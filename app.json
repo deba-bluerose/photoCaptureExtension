@@ -1,0 +1,36 @@
+{
+  "expo": {
+    "name": "PhotoCaptureExtension",
+    "slug": "photoCaptureExtension",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "splash": {
+      "resizeMode": "contain",
+      "backgroundColor": "#ffffff"
+    },
+    "assetBundlePatterns": ["**/*"],
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "This app needs access to your photo library to select existing photographs.",
+        "NSPhotoLibraryAddUsageDescription": "This app needs permission to save edited photographs to your library.",
+        "NSCameraUsageDescription": "This app needs access to your camera to capture photographs."
+      }
+    },
+    "android": {
+      "edgeToEdgeEnabled": true,
+      "permissions": ["CAMERA", "READ_MEDIA_IMAGES", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE"]
+    },
+    "plugins": [
+      ["expo-camera", { "cameraPermission": "Allow $(PRODUCT_NAME) to access your camera to capture photos." }],
+      ["expo-image-picker", { "photosPermission": "Allow $(PRODUCT_NAME) to access your photos.", "videosPermission": false }],
+      "expo-media-library"
+    ],
+    "web": {
+      "bundler": "metro",
+      "output": "static",
+      "favicon": "./assets/favicon.png"
+    }
+  }
+}

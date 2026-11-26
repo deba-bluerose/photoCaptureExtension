@@ -1,0 +1,92 @@
+﻿/**
+ * Core domain types for the photo capture / annotation extension.
+ */
+
+export type AnnotationKind = 'blur' | 'arrow' | 'text';
+
+export interface BlurAnnotation {
+  id: string;
+  kind: 'blur';
+  /** Left edge of the blur rectangle, in original image pixels. */
+  x: number;
+  /** Top edge of the blur rectangle, in original image pixels. */
+  y: number;
+  /** Width of the blur rectangle, in original image pixels. */
+  w: number;
+  /** Height of the blur rectangle, in original image pixels. */
+  h: number;
+  /** Blur strength (Gaussian sigma). */
+  sigma: number;
+  /** Fill color (hex) of the blur mask. */
+  color: string;
+  /** Opacity of the blur fill (0-1). */
+  alpha: number;
+}
+
+export interface ArrowAnnotation {
+  id: string;
+  kind: 'arrow';
+  /** Arrow tail, in original image pixels. */
+  x1: number;
+  y1: number;
+  /** Arrow head, in original image pixels. */
+  x2: number;
+  y2: number;
+  /** Stroke color (hex). */
+  color: string;
+  /** Stroke width in image pixels. */
+  width: number;
+}
+
+export interface TextAnnotation {
+  id: string;
+  kind: 'text';
+  /** Text content. */
+  text: string;
+  /** X position in original image pixels. */
+  x: number;
+  /** Y position in original image pixels. */
+  y: number;
+  /** Font size. */
+  fontSize: number;
+  /** Font color (hex). */
+  color: string;
+  /** Text opacity (0-1). */
+  alpha: number;
+}
+
+export type Annotation = BlurAnnotation | ArrowAnnotation | TextAnnotation;
+
+export interface AttachmentRecord {
+  id: string;
+  /** File URI of the edited (burned-in) photograph. */
+  uri: string;
+  /** File URI used for the thumbnail preview. */
+  thumbnailUri: string;
+  name: string;
+  size: number;
+  contentType: string;
+  createdAt: string; // ISO-8601
+  caseId?: string;
+}
+
+export interface ImageSize {
+  width: number;
+  height: number;
+}
+
+export interface RootStackParamList {
+  Home: undefined;
+  Camera: undefined;
+  Editor: { imageUri: string };
+  Preview: { editedUri: string };
+  Thumbnails: undefined;
+}
+
+export interface EditorChange {
+  annotations: Annotation[];
+}
+
+export function nextId(prefix = 'ann'): string {
+  return ${prefix}__;
+}
