@@ -43,7 +43,7 @@ export default function PhotoDetailsScreen() {
   const [deleting, setDeleting] = useState(false);
 
   const activePhoto = photos[selectedIndex] ?? photos[0];
-  const caseLabel = record.caseId || 'Claim #1042';
+  const caseLabel = record.caseId || '';
 
   const handleConfirmDelete = async () => {
     setDeleting(true);

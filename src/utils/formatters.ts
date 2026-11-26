@@ -1,25 +1,3 @@
-import { CaseItem } from '../types';
-
-export const DEFAULT_CASES: CaseItem[] = [
-  {
-    id: 'claim-1042',
-    caseNumber: 'Claim #1042',
-    address: '123 Main St',
-    status: 'In Progress',
-  },
-  {
-    id: 'claim-1051',
-    caseNumber: 'Claim #1051',
-    address: '456 Oak Ave',
-    status: 'In Progress',
-  },
-  {
-    id: 'claim-1068',
-    caseNumber: 'Claim #1068',
-    address: '789 Pine Rd',
-    status: 'In Progress',
-  },
-];
 
 const MONTHS = [
   'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',

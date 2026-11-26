@@ -27,7 +27,7 @@ export default function HistoryScreen() {
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const route = useRoute<HistoryRoute>();
 
-  const caseId = route.params?.caseId ?? 'Claim #1042';
+  const caseId = route.params?.caseId ?? '';
   const showBottomTabs = route.params?.showBottomTabs ?? false;
 
   const [attachments, setAttachments] = useState<AttachmentRecord[]>([]);

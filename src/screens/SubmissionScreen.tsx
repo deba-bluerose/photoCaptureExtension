@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -29,20 +30,40 @@ type SubmissionRoute = RouteProp<RootStackParamList, 'Submission'>;
 const showMessage = showAlert;
 
 export default function SubmissionScreen() {
+  const isWeb = Platform.OS === 'web';
+  const [webCameraOpen, setWebCameraOpen] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const route = useRoute<SubmissionRoute>();
+  console.log('SubmissionScreen route.params:', route.params);
+  const caseId = route.params?.caseId ?? '';
+  const address = route.params?.address ?? '';
 
-  const caseId = route.params?.caseId ?? 'Claim #1042';
-  const address = route.params?.address ?? '123 Main St';
-
+  const [title, setTitle] = useState('');
+  const [titleError, setTitleError] = useState(false);
   const [stagedPhotos, setStagedPhotos] = useState<StagedPhoto[]>([]);
   const [description, setDescription] = useState('');
   const [attaching, setAttaching] = useState(false);
 
+  const lastProcessedCaptureIdRef = React.useRef<string | undefined>(undefined);
+
   // Handle photo returned from CameraScreen
   useEffect(() => {
     const addedUris = route.params?.addedUris;
+    const captureId = route.params?.captureId;
     if (!addedUris?.length) return;
+
+    if (captureId && lastProcessedCaptureIdRef.current === captureId) {
+      return;
+    }
+    if (captureId) {
+      lastProcessedCaptureIdRef.current = captureId;
+    }
+
     setStagedPhotos((prev) => [
       ...prev,
       ...addedUris.map((uri) => ({
@@ -51,8 +72,8 @@ export default function SubmissionScreen() {
         edited: false,
       })),
     ]);
-    navigation.setParams({ addedUris: undefined });
-  }, [route.params?.addedUris, navigation]);
+    navigation.setParams({ addedUris: undefined, captureId: undefined });
+  }, [route.params?.addedUris, route.params?.captureId, navigation]);
 
   // Handle edited photo returned from EditorScreen
   useEffect(() => {
@@ -85,8 +106,102 @@ export default function SubmissionScreen() {
     navigation,
   ]);
 
-  const handleTakeNewPhoto = () => {
-    navigation.navigate('Camera', { caseId, address });
+  const stopWebStream = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    setWebCameraOpen(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopWebStream();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isWeb && webCameraOpen && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch(() => {});
+    }
+  }, [isWeb, webCameraOpen]);
+
+  const appendPhotosToStage = (uris: string[]) => {
+    if (!uris.length) return;
+    setStagedPhotos((prev) => [
+      ...prev,
+      ...uris.map((uri) => ({
+        id: nextId('photo'),
+        originalUri: uri,
+        edited: false,
+      })),
+    ]);
+  };
+
+  const handleTakeNewPhoto = async () => {
+    if (isWeb) {
+      try {
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+          showMessage(
+            'Camera unavailable',
+            'Browser camera requires HTTPS (or localhost) and camera permission.'
+          );
+          return;
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+        streamRef.current = stream;
+        setWebCameraOpen(true);
+      } catch (error) {
+        showMessage('Camera access failed', error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+
+    try {
+      const permission = await ImagePicker.getCameraPermissionsAsync();
+      let granted = permission.status === 'granted';
+      if (!granted) {
+        const requested = await ImagePicker.requestCameraPermissionsAsync();
+        granted = requested.status === 'granted';
+      }
+      if (!granted) {
+        showMessage('Permission required', 'Please grant camera permission to take a photo.');
+        return;
+      }
+
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+        cameraType: ImagePicker.CameraType.back,
+      });
+
+      if (!result.canceled && result.assets?.length) {
+        appendPhotosToStage(result.assets.map((asset) => asset.uri));
+      }
+    } catch (error) {
+      showMessage('Capture failed', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const handleCaptureWebFrame = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+
+    canvas.width = video.videoWidth || 1280;
+    canvas.height = video.videoHeight || 720;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    stopWebStream();
+    appendPhotosToStage([dataUrl]);
   };
 
   const handleUploadFromLibrary = async () => {
@@ -140,6 +255,13 @@ export default function SubmissionScreen() {
   };
 
   const handleAttachToCase = async () => {
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      setTitleError(true);
+      showMessage('Title required', 'Please enter a title for this submission.');
+      return;
+    }
+
     if (stagedPhotos.length === 0) {
       showMessage('No photos selected', 'Capture or upload at least one photo before attaching.');
       return;
@@ -148,13 +270,13 @@ export default function SubmissionScreen() {
     setAttaching(true);
     try {
       const existingRecords = await attachmentStore.load();
-      // Check if a record with the same caseId already exists
-      const existingRecordIndex = existingRecords.findIndex(
-        (r) => r.caseId === caseId
-      );
+      const existingRecordIndex = caseId
+        ? existingRecords.findIndex((r) => r.caseId === caseId)
+        : -1;
 
       const attachedPhotos: AttachmentPhoto[] = [];
       let totalSize = 0;
+      const safePrefix = (caseId || trimmedTitle).replace(/[^a-zA-Z0-9]/g, '_') || 'submission';
 
       for (const photo of stagedPhotos) {
         const finalUri = photo.editedUri ?? photo.originalUri;
@@ -170,7 +292,7 @@ export default function SubmissionScreen() {
           }
         }
 
-        const fileName = `inspection_${caseId.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now()}_${attachedPhotos.length + 1}.png`;
+        const fileName = `inspection_${safePrefix}_${Date.now()}_${attachedPhotos.length + 1}.png`;
         const result = await pegaAttachment.attachFile({
           uri: finalUri,
           name: fileName,
@@ -197,14 +319,9 @@ export default function SubmissionScreen() {
 
       const trimmedDesc = description.trim();
       const cover = attachedPhotos[0];
-      const title =
-        attachedPhotos.length > 1
-          ? `Exterior Photos (${attachedPhotos.length}) #${existingRecords.length + 1}`
-          : `Exterior Photo ${existingRecords.length + 1}`;
 
       let record: AttachmentRecord;
       if (existingRecordIndex >= 0) {
-        // Update existing record with new photos merged in
         const existingRecord = existingRecords[existingRecordIndex];
         record = {
           id: existingRecord.id,
@@ -212,29 +329,30 @@ export default function SubmissionScreen() {
           thumbnailUri: cover.thumbnailUri,
           photos: [...(existingRecord.photos ?? []), ...attachedPhotos],
           name: cover.name,
-          title,
+          title: trimmedTitle,
           photoType: 'Exterior',
-          description: trimmedDesc || 'Passenger side damage',
+          description: trimmedDesc,
           edited: attachedPhotos.some((p) => p.edited) || existingRecord.edited,
           size: totalSize + (existingRecord.size ?? 0),
           contentType: 'image/png',
           createdAt: new Date().toISOString(),
           caseId,
         };
-        // Replace the existing record in the array
-        const updatedRecords = [record, ...existingRecords.filter((_, i) => i !== existingRecordIndex)];
+        const updatedRecords = [
+          record,
+          ...existingRecords.filter((_, i) => i !== existingRecordIndex),
+        ];
         await attachmentStore.save(updatedRecords);
       } else {
-        // Create new record
         record = {
           id: nextId('sub'),
           uri: cover.uri,
           thumbnailUri: cover.thumbnailUri,
           photos: attachedPhotos,
           name: cover.name,
-          title,
+          title: trimmedTitle,
           photoType: 'Exterior',
-          description: trimmedDesc || 'Passenger side damage',
+          description: trimmedDesc,
           edited: attachedPhotos.some((p) => p.edited),
           size: totalSize,
           contentType: 'image/png',
@@ -244,6 +362,8 @@ export default function SubmissionScreen() {
         await attachmentStore.add(record);
       }
 
+      setTitle('');
+      setTitleError(false);
       setStagedPhotos([]);
       setDescription('');
       setAttaching(false);
@@ -257,11 +377,12 @@ export default function SubmissionScreen() {
 
   const slotCount = Math.max(3, stagedPhotos.length);
   const slots = Array.from({ length: slotCount }, (_, idx) => stagedPhotos[idx] ?? null);
+  const headerTitle = caseId ? `Submit Case - ${caseId}` : 'Submit Case';
 
   return (
     <View style={styles.root}>
       <ScreenHeader
-        title={`Submit Photographs - ${caseId}`}
+        title={headerTitle}
         onBack={() => navigation.goBack()}
       />
 
@@ -270,8 +391,28 @@ export default function SubmissionScreen() {
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
       >
-        <Text style={styles.stepTitle}>1. Capture or Choose</Text>
+        <Text style={styles.stepTitle}>
+          Submission Title <Text style={styles.requiredStar}>*</Text>
+        </Text>
+        <TextInput
+          style={[styles.titleInput, titleError && styles.inputError]}
+          placeholder="Enter a title for this submission (required)..."
+          placeholderTextColor="#9CA3AF"
+          value={title}
+          onChangeText={(text) => {
+            setTitle(text);
+            if (titleError && text.trim()) {
+              setTitleError(false);
+            }
+          }}
+        />
+        {titleError && (
+          <Text style={styles.errorText}>Submission title is required.</Text>
+        )}
+
+        <Text style={[styles.stepTitle, styles.stepSpacing]}>1. Capture or Choose</Text>
         <View style={styles.actionRow}>
           <TouchableOpacity
             activeOpacity={0.85}
@@ -359,6 +500,40 @@ export default function SubmissionScreen() {
           </TouchableOpacity>
         </View>
       </SafeAreaView>
+
+      {isWeb && (
+        <Modal
+          visible={webCameraOpen}
+          animationType="fade"
+          transparent={false}
+          onRequestClose={stopWebStream}
+        >
+          <View style={styles.webCameraModal}>
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              style={{
+                width: '100%',
+                maxHeight: '75vh',
+                objectFit: 'contain',
+                backgroundColor: '#000000',
+              }}
+            />
+            <canvas ref={canvasRef} style={{ display: 'none' }} />
+
+            <View style={styles.webCameraActions}>
+              <TouchableOpacity style={styles.captureBtn} onPress={handleCaptureWebFrame}>
+                <Text style={styles.captureBtnText}>Capture Photo</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.cancelCameraBtn} onPress={stopWebStream}>
+                <Text style={styles.cancelCameraText}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+      )}
     </View>
   );
 }
@@ -367,19 +542,49 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: '#FFFFFF',
+    ...(Platform.OS === 'web'
+      ? ({ height: '100vh', maxHeight: '100vh', overflow: 'hidden' } as any)
+      : null),
   },
   scroll: {
     flex: 1,
+    minHeight: 0,
+    ...(Platform.OS === 'web'
+      ? ({ overflowY: 'auto', WebkitOverflowScrolling: 'touch' } as any)
+      : null),
   },
   content: {
     padding: 18,
-    paddingBottom: 28,
+    paddingBottom: 40,
+    flexGrow: 1,
   },
   stepTitle: {
     fontSize: 15,
     fontWeight: '700',
     color: '#111827',
-    marginBottom: 12,
+    marginBottom: 10,
+  },
+  requiredStar: {
+    color: '#DC2626',
+  },
+  titleInput: {
+    borderWidth: 1,
+    borderColor: '#D1D5DB',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    fontSize: 14,
+    color: '#111827',
+    backgroundColor: '#FFFFFF',
+  },
+  inputError: {
+    borderColor: '#DC2626',
+  },
+  errorText: {
+    color: '#DC2626',
+    fontSize: 12.5,
+    marginTop: 6,
+    fontWeight: '500',
   },
   stepSpacing: {
     marginTop: 22,
@@ -508,5 +713,40 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 15.5,
     fontWeight: '700',
+  },
+  webCameraModal: {
+    flex: 1,
+    backgroundColor: '#000000',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 16,
+  },
+  webCameraActions: {
+    marginTop: 18,
+    width: '100%',
+    maxWidth: 320,
+    alignItems: 'center',
+    gap: 12,
+  },
+  captureBtn: {
+    backgroundColor: '#1D6FF2',
+    borderRadius: 10,
+    paddingVertical: 14,
+    paddingHorizontal: 24,
+    width: '100%',
+    alignItems: 'center',
+  },
+  captureBtnText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  cancelCameraBtn: {
+    paddingVertical: 8,
+  },
+  cancelCameraText: {
+    color: '#D1D5DB',
+    fontSize: 14,
+    fontWeight: '600',
   },
 });

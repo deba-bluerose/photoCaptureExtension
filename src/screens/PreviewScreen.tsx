@@ -29,7 +29,7 @@ const { width: SCREEN_WIDTH } = Dimensions.get('window');
 export default function PreviewScreen() {
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const route = useRoute<PreviewRoute>();
-  const { editedUri, caseId = 'Claim #1042', description: initialDesc = '' } = route.params;
+  const { editedUri, caseId = '', description: initialDesc = '' } = route.params;
 
   const [sending, setSending] = useState(false);
   const [description, setDescription] = useState(initialDesc);

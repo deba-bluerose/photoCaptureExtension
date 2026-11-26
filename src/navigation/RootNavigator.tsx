@@ -25,6 +25,7 @@ export type RootStackParamList = {
         editedPhotoId?: string;
         editedUri?: string;
         editedAnnotations?: Annotation[];
+        captureId?: string;
       }
     | undefined;
   Camera: { caseId?: string; address?: string } | undefined;

@@ -43,7 +43,7 @@ export default function ProfileScreen() {
       navigation.navigate('Home');
     } else if (tab === 'history') {
       navigation.navigate('History', {
-        caseId: 'Claim #1042',
+        caseId: 'Claim #XXXX',
         showBottomTabs: true,
       });
     }
