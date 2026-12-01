@@ -6,6 +6,7 @@ import {
   LayoutChangeEvent,
   Modal,
   Platform,
+  ScrollView,
   StatusBar,
   StyleSheet,
   Text,
@@ -19,7 +20,9 @@ import * as ImageManipulator from 'expo-image-manipulator';
 import { captureRef } from 'react-native-view-shot';
 import Svg, {
   Circle as SvgCircle,
+  Ellipse as SvgEllipse,
   Line as SvgLine,
+  Path as SvgPath,
   Polygon as SvgPolygon,
   Polyline as SvgPolyline,
   Rect as SvgRect,
@@ -45,7 +48,7 @@ import { StackNavigationProp } from '@react-navigation/stack';
 
 import { RootStackParamList } from '../navigation/RootNavigator';
 import {
-  Annotation,
+  Annotation as BaseAnnotation,
   ArrowAnnotation,
   BlurAnnotation,
   HighlighterAnnotation,
@@ -62,14 +65,78 @@ import {
   HighlighterToolIcon,
   TextToolIcon,
   UndoIcon,
+  RedoIcon,
 } from '../components/Icons';
 
 type EditorRoute = RouteProp<RootStackParamList, 'Editor'>;
-type ToolMode = 'select' | 'blur' | 'arrow' | 'highlighter' | 'text';
+type ToolMode =
+  | 'select'
+  | 'blur'
+  | 'arrow'
+  | 'highlighter'
+  | 'text'
+  | 'crop'
+  | 'rect'
+  | 'circle'
+  | 'speech';
 type Corner = 'tl' | 'tr' | 'bl' | 'br';
 
+export type RectShapeAnnotation = {
+  id: string;
+  kind: 'rect';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color: string;
+  strokeWidth: number;
+  filled: boolean;
+};
+
+export type CircleShapeAnnotation = {
+  id: string;
+  kind: 'circle';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color: string;
+  strokeWidth: number;
+  filled: boolean;
+};
+
+export type SpeechBubbleAnnotation = {
+  id: string;
+  kind: 'speech';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  tailX: number;
+  tailY: number;
+  text: string;
+  fontSize: number;
+  color: string;
+  filled: boolean;
+};
+
+type ExtendedAnnotation =
+  | BaseAnnotation
+  | RectShapeAnnotation
+  | CircleShapeAnnotation
+  | SpeechBubbleAnnotation;
+
+type CropRect = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
 const MIN_BLUR_SIZE = APP_CONFIG.editor.minBlurSize;
+const MIN_SHAPE_SIZE = 24;
 const MAX_UNDO_STEPS = APP_CONFIG.editor.maxUndoSteps;
+const CAROUSEL_STEP_PX = 180;
 
 const COLOR_SWATCHES = [
   '#EF4444', // Red
@@ -81,9 +148,38 @@ const COLOR_SWATCHES = [
   '#111827', // Black
 ];
 
+function EditActionIcon({ color = '#111827', size = 20 }: { color?: string; size?: number }) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <SvgPath
+        d="M12 20h9M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"
+        stroke={color}
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Svg>
+  );
+}
+
+function DeleteActionIcon({ color = '#111827', size = 20 }: { color?: string; size?: number }) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <SvgPath
+        d="M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14M10 11v6M14 11v6"
+        stroke={color}
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Svg>
+  );
+}
+
+
 type Grab = {
   id: string;
-  kind: 'move' | 'resize' | 'endpoint';
+  kind: 'move' | 'resize' | 'endpoint' | 'tail';
   corner?: Corner;
   end?: 'start' | 'end';
   origin: { x: number; y: number };
@@ -195,6 +291,59 @@ const buildStrokePath = (points: Array<{ x: number; y: number }>) => {
   return builder.build();
 };
 
+const buildSpeechBubbleSvgPath = (
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  tailX: number,
+  tailY: number,
+  r = 12
+) => {
+  const radius = Math.min(r, w / 4, h / 4);
+  const cy = y + h / 2;
+  const tailHalf = Math.min(14, w * 0.12, h * 0.12);
+  const baseMidX = Math.max(
+    x + radius + tailHalf,
+    Math.min(x + w - radius - tailHalf, tailX)
+  );
+  const baseY = tailY >= cy ? y + h : y;
+
+  if (tailY >= cy) {
+    return [
+      `M ${x + radius} ${y}`,
+      `L ${x + w - radius} ${y}`,
+      `Q ${x + w} ${y} ${x + w} ${y + radius}`,
+      `L ${x + w} ${y + h - radius}`,
+      `Q ${x + w} ${y + h} ${x + w - radius} ${y + h}`,
+      `L ${Math.min(x + w - radius, baseMidX + tailHalf)} ${baseY}`,
+      `L ${tailX} ${tailY}`,
+      `L ${Math.max(x + radius, baseMidX - tailHalf)} ${baseY}`,
+      `L ${x + radius} ${y + h}`,
+      `Q ${x} ${y + h} ${x} ${y + h - radius}`,
+      `L ${x} ${y + radius}`,
+      `Q ${x} ${y} ${x + radius} ${y}`,
+      'Z',
+    ].join(' ');
+  }
+
+  return [
+    `M ${x + radius} ${y}`,
+    `L ${Math.max(x + radius, baseMidX - tailHalf)} ${baseY}`,
+    `L ${tailX} ${tailY}`,
+    `L ${Math.min(x + w - radius, baseMidX + tailHalf)} ${baseY}`,
+    `L ${x + w - radius} ${y}`,
+    `Q ${x + w} ${y} ${x + w} ${y + radius}`,
+    `L ${x + w} ${y + h - radius}`,
+    `Q ${x + w} ${y + h} ${x + w - radius} ${y + h}`,
+    `L ${x + radius} ${y + h}`,
+    `Q ${x} ${y + h} ${x} ${y + h - radius}`,
+    `L ${x} ${y + radius}`,
+    `Q ${x} ${y} ${x + radius} ${y}`,
+    'Z',
+  ].join(' ');
+};
+
 const isSkiaAvailable = (): boolean => {
   try {
     return Boolean(
@@ -230,12 +379,22 @@ type WebGlobals = {
         lineJoin: string;
         font: string;
         textBaseline: string;
+        textAlign: string;
         shadowColor: string;
         shadowBlur: number;
         save: () => void;
         restore: () => void;
         beginPath: () => void;
         rect: (x: number, y: number, w: number, h: number) => void;
+        ellipse: (
+          cx: number,
+          cy: number,
+          rx: number,
+          ry: number,
+          rot: number,
+          start: number,
+          end: number
+        ) => void;
         clip: () => void;
         moveTo: (x: number, y: number) => void;
         lineTo: (x: number, y: number) => void;
@@ -243,7 +402,17 @@ type WebGlobals = {
         stroke: () => void;
         fill: () => void;
         fillRect: (x: number, y: number, w: number, h: number) => void;
-        drawImage: (img: unknown, x: number, y: number, w: number, h: number) => void;
+        drawImage: (
+          img: unknown,
+          sx: number,
+          sy: number,
+          sw: number,
+          sh: number,
+          dx?: number,
+          dy?: number,
+          dw?: number,
+          dh?: number
+        ) => void;
         fillText: (text: string, x: number, y: number) => void;
       } | null;
       toDataURL: (type: string) => string;
@@ -316,7 +485,13 @@ async function getFallbackImageSize(uri: string): Promise<ImageSize | null> {
   return new Promise((resolve) => {
     RNImage.getSize(
       uri,
-      (width, height) => resolve({ width, height }),
+      (width, height) => {
+        if (width > 0 && height > 0) {
+          resolve({ width, height });
+        } else {
+          resolve(null);
+        }
+      },
       () => resolve(null)
     );
   });
@@ -325,9 +500,14 @@ async function getFallbackImageSize(uri: string): Promise<ImageSize | null> {
 export default function EditorScreen() {
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const route = useRoute<EditorRoute>();
-  const { imageUri, photoId, caseId, address, initialAnnotations } = route.params;
+  const { imageUri: initialUri, photoId, caseId, initialAnnotations } = route.params;
 
   const shotRef = useRef<React.ElementRef<typeof View> | null>(null);
+  const responderRef = useRef<React.ElementRef<typeof View> | null>(null);
+  const carouselRef = useRef<ScrollView | null>(null);
+  const carouselScrollX = useRef<number>(0);
+
+  const [currentUri, setCurrentUri] = useState<string>(initialUri);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -337,25 +517,63 @@ export default function EditorScreen() {
   const [imageLoading, setImageLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
 
-  const [annotations, setAnnotations] = useState<Annotation[]>(initialAnnotations ?? []);
-  const [undoStack, setUndoStack] = useState<Annotation[][]>([]);
+  const [annotations, setAnnotations] = useState<ExtendedAnnotation[]>(() => {
+    const incoming = (initialAnnotations as ExtendedAnnotation[]) ?? [];
+    const seen = new Set<string>();
+    return incoming.filter((item) => {
+      if (!item?.id || seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    });
+  });
+
+  const [undoStack, setUndoStack] = useState<ExtendedAnnotation[][]>([]);
+  const [redoStack, setRedoStack] = useState<ExtendedAnnotation[][]>([]);
+
+  const [toolsExpanded, setToolsExpanded] = useState<boolean>(false);
   const [mode, setMode] = useState<ToolMode>('blur');
   const [activeColor, setActiveColor] = useState<string>('#EF4444');
+  const [shapeFilled, setShapeFilled] = useState<boolean>(false);
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
   const [blurSigma] = useState<number>(APP_CONFIG.editor.defaultBlurSigma);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Annotation | null>(null);
+  const [draft, setDraft] = useState<ExtendedAnnotation | null>(null);
   const [grab, setGrab] = useState<Grab | null>(null);
   const [processing, setProcessing] = useState(false);
 
-  // Text prompt modal state
+  const [cropRect, setCropRect] = useState<CropRect | null>(null);
+  const [cropGrab, setCropGrab] = useState<{
+    kind: 'move' | 'resize';
+    corner?: Corner;
+    origin: { x: number; y: number };
+    meta: CropRect;
+  } | null>(null);
+
   const [textModalVisible, setTextModalVisible] = useState(false);
+  const [textModalKind, setTextModalKind] = useState<'text' | 'speech'>('text');
   const [textInputValue, setTextInputValue] = useState('');
   const [pendingTextPoint, setPendingTextPoint] = useState<{ x: number; y: number } | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
 
   const startImage = useRef({ x: 0, y: 0 });
   const dragChanged = useRef(false);
+
+  useEffect(() => {
+    setCurrentUri(initialUri);
+    const incoming = (initialAnnotations as ExtendedAnnotation[]) ?? [];
+    const seen = new Set<string>();
+    const deduped = incoming.filter((item) => {
+      if (!item?.id || seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    });
+    setAnnotations(deduped);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedId(null);
+    setDraft(null);
+    setGrab(null);
+  }, [initialUri, initialAnnotations]);
 
   const onCanvasLayout = useCallback((e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
@@ -364,7 +582,6 @@ export default function EditorScreen() {
     );
   }, []);
 
-  // Multi-stage image loader: fast Skia decode -> PNG transcode fallback -> RNImage + SVG fallback
   useEffect(() => {
     let cancelled = false;
 
@@ -372,11 +589,11 @@ export default function EditorScreen() {
       setImageLoading(true);
       setLoadFailed(false);
       setSkiaImage(null);
+      setImageSize(null);
 
-      // Always resolve natural dimensions quickly so RNImage fallback works immediately
-      const fallbackSizePromise = getFallbackImageSize(imageUri).then((sz) => {
+      const fallbackSizePromise = getFallbackImageSize(currentUri).then((sz) => {
         if (!cancelled && sz) {
-          setImageSize((prev) => prev ?? sz);
+          setImageSize(sz);
         }
         return sz;
       });
@@ -385,17 +602,15 @@ export default function EditorScreen() {
       let decoded: SkImage | null = null;
 
       if (skiaReady) {
-        // Stage 1: Direct Skia loadImage
         try {
-          decoded = await loadImage(imageUri);
+          decoded = await loadImage(currentUri);
         } catch {
           decoded = null;
         }
 
-        // Stage 2: Convert to clean PNG bytes if direct Skia decode failed
         if (!decoded && !cancelled) {
           if (Platform.OS === 'web') {
-            const png = await convertWebUriToPngBase64(imageUri);
+            const png = await convertWebUriToPngBase64(currentUri);
             if (png && !cancelled) {
               setImageSize({ width: png.width, height: png.height });
               try {
@@ -408,7 +623,7 @@ export default function EditorScreen() {
           } else {
             try {
               const manipulated = await ImageManipulator.manipulateAsync(
-                imageUri,
+                currentUri,
                 [],
                 { format: ImageManipulator.SaveFormat.PNG, base64: true }
               );
@@ -436,16 +651,13 @@ export default function EditorScreen() {
             width: decoded.width(),
             height: decoded.height(),
           });
+          setLoadFailed(false);
         } else if (fallbackSz) {
-          // Skia decode failed but we have fallback size dimensions.
-          // Try ImageManipulator fallback (already handled in Stage 2 above),
-          // if decoded is still null here it means that also failed.
-          // As a final fallback, try to use RNImage to at least get the image up.
-          // Set image size and mark as loading failed since we can't render via Skia.
           setImageSize({ width: fallbackSz.width, height: fallbackSz.height });
-          setLoadFailed(true);
+          setLoadFailed(false);
         } else {
-          setLoadFailed(true);
+          setImageSize({ width: 1200, height: 900 });
+          setLoadFailed(false);
         }
         setImageLoading(false);
       }
@@ -455,7 +667,7 @@ export default function EditorScreen() {
     return () => {
       cancelled = true;
     };
-  }, [imageUri]);
+  }, [currentUri]);
 
   const display = useMemo<Display | null>(() => {
     if (!imageSize || canvasSize.width <= 0 || canvasSize.height <= 0) {
@@ -476,10 +688,32 @@ export default function EditorScreen() {
     };
   }, [imageSize, canvasSize]);
 
+  const selectedAnnotation = useMemo(
+    () => annotations.find((a) => a.id === selectedId) ?? null,
+    [annotations, selectedId]
+  );
+
+  const showShapeFillToggle =
+    mode === 'rect' ||
+    mode === 'circle' ||
+    selectedAnnotation?.kind === 'rect' ||
+    selectedAnnotation?.kind === 'circle';
+
+  const effectiveShapeFilled =
+    selectedAnnotation?.kind === 'rect' || selectedAnnotation?.kind === 'circle'
+      ? selectedAnnotation.filled
+      : shapeFilled;
+
+  const scrollCarouselBy = useCallback((deltaX: number) => {
+    const nextX = Math.max(0, carouselScrollX.current + deltaX);
+    carouselRef.current?.scrollTo({ x: nextX, animated: true });
+  }, []);
+
   const recordHistory = useCallback(
-    (snapshot?: Annotation[]) => {
+    (snapshot?: ExtendedAnnotation[]) => {
       const stateToPush = snapshot ?? annotations;
       setUndoStack((prev) => [...prev.slice(-(MAX_UNDO_STEPS - 1)), stateToPush]);
+      setRedoStack([]);
     },
     [annotations]
   );
@@ -487,12 +721,24 @@ export default function EditorScreen() {
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
     const previous = undoStack[undoStack.length - 1];
+    setRedoStack((prev) => [...prev, annotations]);
     setUndoStack((prev) => prev.slice(0, prev.length - 1));
     setAnnotations(previous);
     setSelectedId(null);
     setDraft(null);
     setGrab(null);
-  }, [undoStack]);
+  }, [undoStack, annotations]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setUndoStack((prev) => [...prev, annotations]);
+    setRedoStack((prev) => prev.slice(0, prev.length - 1));
+    setAnnotations(next);
+    setSelectedId(null);
+    setDraft(null);
+    setGrab(null);
+  }, [redoStack, annotations]);
 
   const handleDeleteSelected = useCallback(() => {
     if (!selectedId) return;
@@ -502,6 +748,44 @@ export default function EditorScreen() {
     setDraft(null);
     setGrab(null);
   }, [selectedId, recordHistory]);
+
+  const handleToggleFillOption = useCallback(() => {
+    const nextFilled = !effectiveShapeFilled;
+    setShapeFilled(nextFilled);
+    if (
+      selectedAnnotation &&
+      (selectedAnnotation.kind === 'rect' || selectedAnnotation.kind === 'circle')
+    ) {
+      recordHistory();
+      setAnnotations((prev) =>
+        prev.map((a) =>
+          a.id === selectedAnnotation.id ? { ...a, filled: nextFilled } : a
+        )
+      );
+    }
+  }, [effectiveShapeFilled, selectedAnnotation, recordHistory]);
+
+  const handleEditButtonPress = useCallback(() => {
+    setToolsExpanded(true);
+    setCropRect(null);
+    setDraft(null);
+    setGrab(null);
+
+    if (
+      selectedAnnotation &&
+      (selectedAnnotation.kind === 'text' || selectedAnnotation.kind === 'speech')
+    ) {
+      setTextModalKind(selectedAnnotation.kind);
+      setEditingTextId(selectedAnnotation.id);
+      setTextInputValue(selectedAnnotation.text);
+      setPendingTextPoint({ x: selectedAnnotation.x, y: selectedAnnotation.y });
+      setTextModalVisible(true);
+      return;
+    }
+
+    // Switch to 'select' mode so touching any placed shape/annotation selects & edits it
+    setMode('select');
+  }, [selectedAnnotation]);
 
   const clampBlurRect = useCallback(
     (ann: BlurAnnotation): BlurAnnotation => {
@@ -515,15 +799,109 @@ export default function EditorScreen() {
     [imageSize]
   );
 
+  const clampShapeBox = useCallback(
+    <T extends { x: number; y: number; w: number; h: number }>(box: T): T => {
+      if (!imageSize) return box;
+      const w = Math.min(Math.max(box.w, MIN_SHAPE_SIZE), imageSize.width);
+      const h = Math.min(Math.max(box.h, MIN_SHAPE_SIZE), imageSize.height);
+      const x = Math.max(0, Math.min(box.x, imageSize.width - w));
+      const y = Math.max(0, Math.min(box.y, imageSize.height - h));
+      return { ...box, x, y, w, h };
+    },
+    [imageSize]
+  );
+
+  const initCropBox = useCallback(() => {
+    if (!imageSize) return;
+    const padX = imageSize.width * 0.1;
+    const padY = imageSize.height * 0.1;
+    setCropRect({
+      x: padX,
+      y: padY,
+      w: Math.max(MIN_SHAPE_SIZE * 2, imageSize.width - padX * 2),
+      h: Math.max(MIN_SHAPE_SIZE * 2, imageSize.height - padY * 2),
+    });
+  }, [imageSize]);
+
+  const handleApplyCrop = async () => {
+    if (!cropRect || !imageSize) return;
+    const originX = Math.max(0, Math.round(cropRect.x));
+    const originY = Math.max(0, Math.round(cropRect.y));
+    const width = Math.max(1, Math.min(Math.round(cropRect.w), imageSize.width - originX));
+    const height = Math.max(1, Math.min(Math.round(cropRect.h), imageSize.height - originY));
+
+    setProcessing(true);
+    try {
+      if (Platform.OS === 'web') {
+        const g = globalThis as unknown as WebGlobals;
+        if (g.Image && g.document) {
+          const ImageCtor = g.Image;
+          const doc = g.document;
+          const croppedUrl = await new Promise<string | null>((resolve) => {
+            const img = new ImageCtor();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => {
+              const canvas = doc.createElement('canvas');
+              canvas.width = width;
+              canvas.height = height;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return resolve(null);
+              ctx.drawImage(img, originX, originY, width, height, 0, 0, width, height);
+              resolve(canvas.toDataURL('image/png'));
+            };
+            img.onerror = () => resolve(null);
+            img.src = currentUri;
+          });
+          if (croppedUrl) {
+            setCurrentUri(croppedUrl);
+            setImageSize({ width, height });
+            setAnnotations([]);
+            setUndoStack([]);
+            setRedoStack([]);
+          }
+        }
+      } else {
+        const result = await ImageManipulator.manipulateAsync(
+          currentUri,
+          [{ crop: { originX, originY, width, height } }],
+          { compress: 0.92, format: ImageManipulator.SaveFormat.PNG }
+        );
+        if (result?.uri) {
+          setCurrentUri(result.uri);
+          setImageSize({ width: result.width, height: result.height });
+          setAnnotations([]);
+          setUndoStack([]);
+          setRedoStack([]);
+        }
+      }
+      setCropRect(null);
+      setMode('select');
+    } catch (err) {
+      showAlert('Crop failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setProcessing(false);
+    }
+  };
+
   const hitTest = useCallback(
     (ix: number, iy: number): Omit<Grab, 'origin' | 'meta'> | null => {
       if (!display) return null;
-      const ptol = 18 / display.scale;
-      const etol = 18 / display.scale;
+      const ptol = 20 / display.scale;
+      const etol = 20 / display.scale;
 
       for (let i = annotations.length - 1; i >= 0; i -= 1) {
         const ann = annotations[i];
-        if (ann.kind === 'blur') {
+        if (ann.kind === 'speech') {
+          if (Math.hypot(ix - ann.tailX, iy - ann.tailY) <= etol) {
+            return { id: ann.id, kind: 'tail' };
+          }
+        }
+        if (
+          ann.kind === 'blur' ||
+          ann.kind === 'rect' ||
+          ann.kind === 'circle' ||
+          ann.kind === 'speech'
+        ) {
           const corners: Array<{ key: Corner; cx: number; cy: number }> = [
             { key: 'tl', cx: ann.x, cy: ann.y },
             { key: 'tr', cx: ann.x + ann.w, cy: ann.y },
@@ -550,14 +928,14 @@ export default function EditorScreen() {
           if (Math.hypot(ix - ann.x2, iy - ann.y2) <= etol) {
             return { id: ann.id, kind: 'endpoint', end: 'end' };
           }
-          if (distToSegment(ix, iy, ann.x1, ann.y1, ann.x2, ann.y2) <= 14 / display.scale) {
+          if (distToSegment(ix, iy, ann.x1, ann.y1, ann.x2, ann.y2) <= 16 / display.scale) {
             return { id: ann.id, kind: 'move' };
           }
         } else if (ann.kind === 'highlighter') {
           for (let j = 1; j < ann.points.length; j += 1) {
             const p0 = ann.points[j - 1];
             const p1 = ann.points[j];
-            if (distToSegment(ix, iy, p0.x, p0.y, p1.x, p1.y) <= 18 / display.scale) {
+            if (distToSegment(ix, iy, p0.x, p0.y, p1.x, p1.y) <= 20 / display.scale) {
               return { id: ann.id, kind: 'move' };
             }
           }
@@ -586,6 +964,23 @@ export default function EditorScreen() {
     } else if (nextMode === 'arrow' && activeColor === '#FACC15') {
       setActiveColor('#EF4444');
     }
+
+    if (nextMode === 'crop') {
+      setMode((prev) => {
+        if (prev === 'crop') {
+          setCropRect(null);
+          return 'select';
+        }
+        initCropBox();
+        return 'crop';
+      });
+      setSelectedId(null);
+      setGrab(null);
+      setDraft(null);
+      return;
+    }
+
+    setCropRect(null);
     setMode((prev) => (prev === nextMode ? 'select' : nextMode));
     setGrab(null);
     setDraft(null);
@@ -611,7 +1006,23 @@ export default function EditorScreen() {
       locationY?: number;
       offsetX?: number;
       offsetY?: number;
+      clientX?: number;
+      clientY?: number;
     };
+
+    if (Platform.OS === 'web' && typeof ne.clientX === 'number' && typeof ne.clientY === 'number') {
+      const el = responderRef.current as unknown as {
+        getBoundingClientRect?: () => { left: number; top: number };
+      } | null;
+      if (el?.getBoundingClientRect) {
+        const rect = el.getBoundingClientRect();
+        return {
+          lx: ne.clientX - rect.left,
+          ly: ne.clientY - rect.top,
+        };
+      }
+    }
+
     return {
       lx: ne.locationX ?? ne.offsetX ?? 0,
       ly: ne.locationY ?? ne.offsetY ?? 0,
@@ -629,14 +1040,53 @@ export default function EditorScreen() {
       startImage.current = pt;
       dragChanged.current = false;
 
+      if (mode === 'crop' && cropRect) {
+        const ptol = 22 / display.scale;
+        const corners: Array<{ key: Corner; cx: number; cy: number }> = [
+          { key: 'tl', cx: cropRect.x, cy: cropRect.y },
+          { key: 'tr', cx: cropRect.x + cropRect.w, cy: cropRect.y },
+          { key: 'bl', cx: cropRect.x, cy: cropRect.y + cropRect.h },
+          { key: 'br', cx: cropRect.x + cropRect.w, cy: cropRect.y + cropRect.h },
+        ];
+        for (const c of corners) {
+          if (Math.abs(pt.x - c.cx) <= ptol && Math.abs(pt.y - c.cy) <= ptol) {
+            setCropGrab({ kind: 'resize', corner: c.key, origin: pt, meta: { ...cropRect } });
+            return;
+          }
+        }
+        if (
+          pt.x >= cropRect.x &&
+          pt.x <= cropRect.x + cropRect.w &&
+          pt.y >= cropRect.y &&
+          pt.y <= cropRect.y + cropRect.h
+        ) {
+          setCropGrab({ kind: 'move', origin: pt, meta: { ...cropRect } });
+          return;
+        }
+      }
+
       const hit = hitTest(pt.x, pt.y);
       if (hit && (mode === 'select' || hit.id === selectedId)) {
         const ann = annotations.find((a) => a.id === hit.id);
         if (ann) {
           setSelectedId(hit.id);
+          if (ann.kind === 'rect' || ann.kind === 'circle' || ann.kind === 'speech') {
+            setShapeFilled(ann.filled);
+          }
           const meta: Record<string, number> =
-            ann.kind === 'blur'
-              ? { x: ann.x, y: ann.y, w: ann.w, h: ann.h }
+            ann.kind === 'blur' ||
+            ann.kind === 'rect' ||
+            ann.kind === 'circle' ||
+            ann.kind === 'speech'
+              ? {
+                  x: ann.x,
+                  y: ann.y,
+                  w: ann.w,
+                  h: ann.h,
+                  ...(ann.kind === 'speech'
+                    ? { tailX: ann.tailX, tailY: ann.tailY }
+                    : {}),
+                }
               : ann.kind === 'arrow'
               ? { x1: ann.x1, y1: ann.y1, x2: ann.x2, y2: ann.y2 }
               : ann.kind === 'text'
@@ -666,6 +1116,21 @@ export default function EditorScreen() {
         });
         setSelectedId(null);
         setGrab(null);
+      } else if (mode === 'rect' || mode === 'circle') {
+        const strokeWidth = Math.max(4, (imageSize?.width ?? 1000) * 0.005);
+        setDraft({
+          id: nextId(mode),
+          kind: mode,
+          x: pt.x,
+          y: pt.y,
+          w: MIN_SHAPE_SIZE,
+          h: MIN_SHAPE_SIZE,
+          color: activeColor,
+          strokeWidth,
+          filled: shapeFilled,
+        });
+        setSelectedId(null);
+        setGrab(null);
       } else if (mode === 'arrow') {
         const scaleStroke = Math.max(4, (imageSize?.width ?? 1000) * 0.006);
         setDraft({
@@ -692,10 +1157,11 @@ export default function EditorScreen() {
         });
         setSelectedId(null);
         setGrab(null);
-      } else if (mode === 'text') {
+      } else if (mode === 'text' || mode === 'speech') {
         if (hit) {
           const existing = annotations.find((a) => a.id === hit.id);
-          if (existing?.kind === 'text') {
+          if (existing?.kind === 'text' || existing?.kind === 'speech') {
+            setTextModalKind(existing.kind);
             setEditingTextId(existing.id);
             setTextInputValue(existing.text);
             setPendingTextPoint({ x: existing.x, y: existing.y });
@@ -703,6 +1169,7 @@ export default function EditorScreen() {
             return;
           }
         }
+        setTextModalKind(mode);
         setEditingTextId(null);
         setTextInputValue('');
         setPendingTextPoint(pt);
@@ -715,14 +1182,16 @@ export default function EditorScreen() {
     [
       display,
       colorPickerOpen,
-      hitTest,
       mode,
+      cropRect,
+      hitTest,
       selectedId,
       annotations,
       recordHistory,
       blurSigma,
-      activeColor,
       imageSize,
+      activeColor,
+      shapeFilled,
     ]
   );
 
@@ -731,6 +1200,40 @@ export default function EditorScreen() {
       if (!display) return;
       const { lx, ly } = getLocalCoords(e);
       const pt = toImage(display, lx, ly);
+
+      if (cropGrab && cropRect) {
+        const dx = pt.x - cropGrab.origin.x;
+        const dy = pt.y - cropGrab.origin.y;
+        const m = cropGrab.meta;
+        if (cropGrab.kind === 'move') {
+          setCropRect(clampShapeBox({ ...m, x: m.x + dx, y: m.y + dy }));
+        } else {
+          let { x, y, w, h } = m;
+          if (cropGrab.corner === 'br') {
+            w = Math.max(MIN_SHAPE_SIZE * 2, m.w + dx);
+            h = Math.max(MIN_SHAPE_SIZE * 2, m.h + dy);
+          } else if (cropGrab.corner === 'bl') {
+            const nw = Math.max(MIN_SHAPE_SIZE * 2, m.w - dx);
+            x = m.x + (m.w - nw);
+            w = nw;
+            h = Math.max(MIN_SHAPE_SIZE * 2, m.h + dy);
+          } else if (cropGrab.corner === 'tr') {
+            const nh = Math.max(MIN_SHAPE_SIZE * 2, m.h - dy);
+            y = m.y + (m.h - nh);
+            w = Math.max(MIN_SHAPE_SIZE * 2, m.w + dx);
+            h = nh;
+          } else if (cropGrab.corner === 'tl') {
+            const nw = Math.max(MIN_SHAPE_SIZE * 2, m.w - dx);
+            const nh = Math.max(MIN_SHAPE_SIZE * 2, m.h - dy);
+            x = m.x + (m.w - nw);
+            y = m.y + (m.h - nh);
+            w = nw;
+            h = nh;
+          }
+          setCropRect(clampShapeBox({ x, y, w, h }));
+        }
+        return;
+      }
 
       if (draft?.kind === 'blur') {
         const x = Math.min(pt.x, startImage.current.x);
@@ -741,6 +1244,16 @@ export default function EditorScreen() {
           y,
           w: Math.max(MIN_BLUR_SIZE, Math.abs(pt.x - startImage.current.x)),
           h: Math.max(MIN_BLUR_SIZE, Math.abs(pt.y - startImage.current.y)),
+        });
+      } else if (draft?.kind === 'rect' || draft?.kind === 'circle') {
+        const x = Math.min(pt.x, startImage.current.x);
+        const y = Math.min(pt.y, startImage.current.y);
+        setDraft({
+          ...draft,
+          x,
+          y,
+          w: Math.max(MIN_SHAPE_SIZE, Math.abs(pt.x - startImage.current.x)),
+          h: Math.max(MIN_SHAPE_SIZE, Math.abs(pt.y - startImage.current.y)),
         });
       } else if (draft?.kind === 'arrow') {
         setDraft({ ...draft, x2: pt.x, y2: pt.y });
@@ -785,6 +1298,75 @@ export default function EditorScreen() {
               }
               return clampBlurRect({ ...ann, x, y, w, h });
             }
+            if (ann.kind === 'rect' || ann.kind === 'circle') {
+              const m = grab.meta;
+              let { x, y, w, h } = m;
+              if (grab.kind === 'move') {
+                x = m.x + dx;
+                y = m.y + dy;
+              } else if (grab.kind === 'resize') {
+                if (grab.corner === 'br') {
+                  w = Math.max(MIN_SHAPE_SIZE, m.w + dx);
+                  h = Math.max(MIN_SHAPE_SIZE, m.h + dy);
+                } else if (grab.corner === 'bl') {
+                  const nw = Math.max(MIN_SHAPE_SIZE, m.w - dx);
+                  x = m.x + (m.w - nw);
+                  w = nw;
+                  h = Math.max(MIN_SHAPE_SIZE, m.h + dy);
+                } else if (grab.corner === 'tr') {
+                  const nh = Math.max(MIN_SHAPE_SIZE, m.h - dy);
+                  y = m.y + (m.h - nh);
+                  w = Math.max(MIN_SHAPE_SIZE, m.w + dx);
+                  h = nh;
+                } else if (grab.corner === 'tl') {
+                  const nw = Math.max(MIN_SHAPE_SIZE, m.w - dx);
+                  const nh = Math.max(MIN_SHAPE_SIZE, m.h - dy);
+                  x = m.x + (m.w - nw);
+                  y = m.y + (m.h - nh);
+                  w = nw;
+                  h = nh;
+                }
+              }
+              return clampShapeBox({ ...ann, x, y, w, h });
+            }
+            if (ann.kind === 'speech') {
+              const m = grab.meta;
+              if (grab.kind === 'tail') {
+                return { ...ann, tailX: pt.x, tailY: pt.y };
+              }
+              if (grab.kind === 'move') {
+                return {
+                  ...ann,
+                  x: m.x + dx,
+                  y: m.y + dy,
+                  tailX: m.tailX + dx,
+                  tailY: m.tailY + dy,
+                };
+              }
+              let { x, y, w, h } = m;
+              if (grab.corner === 'br') {
+                w = Math.max(80, m.w + dx);
+                h = Math.max(48, m.h + dy);
+              } else if (grab.corner === 'bl') {
+                const nw = Math.max(80, m.w - dx);
+                x = m.x + (m.w - nw);
+                w = nw;
+                h = Math.max(48, m.h + dy);
+              } else if (grab.corner === 'tr') {
+                const nh = Math.max(48, m.h - dy);
+                y = m.y + (m.h - nh);
+                w = Math.max(80, m.w + dx);
+                h = nh;
+              } else if (grab.corner === 'tl') {
+                const nw = Math.max(80, m.w - dx);
+                const nh = Math.max(48, m.h - dy);
+                x = m.x + (m.w - nw);
+                y = m.y + (m.h - nh);
+                w = nw;
+                h = nh;
+              }
+              return { ...ann, x, y, w, h };
+            }
             if (ann.kind === 'arrow') {
               const m = grab.meta;
               if (grab.kind === 'move') {
@@ -813,13 +1395,22 @@ export default function EditorScreen() {
         );
       }
     },
-    [display, draft, grab, clampBlurRect]
+    [display, cropGrab, cropRect, draft, grab, clampBlurRect, clampShapeBox]
   );
 
   const onTouchEnd = useCallback(() => {
+    setCropGrab(null);
+
     if (draft?.kind === 'blur') {
       const fitted = clampBlurRect(draft);
       if (fitted.w >= MIN_BLUR_SIZE && fitted.h >= MIN_BLUR_SIZE) {
+        recordHistory();
+        setAnnotations((prev) => [...prev, fitted]);
+        setSelectedId(fitted.id);
+      }
+    } else if (draft?.kind === 'rect' || draft?.kind === 'circle') {
+      const fitted = clampShapeBox(draft);
+      if (fitted.w >= MIN_SHAPE_SIZE && fitted.h >= MIN_SHAPE_SIZE) {
         recordHistory();
         setAnnotations((prev) => [...prev, fitted]);
         setSelectedId(fitted.id);
@@ -843,7 +1434,7 @@ export default function EditorScreen() {
 
     setDraft(null);
     setGrab(null);
-  }, [draft, grab, clampBlurRect, recordHistory]);
+  }, [draft, grab, clampBlurRect, clampShapeBox, recordHistory]);
 
   const handleConfirmText = () => {
     const trimmed = textInputValue.trim();
@@ -859,19 +1450,45 @@ export default function EditorScreen() {
       );
       setSelectedId(editingTextId);
     } else if (pendingTextPoint) {
-      const fontSize = Math.max(22, Math.round((imageSize?.width ?? 1000) * 0.035));
-      const ann: TextAnnotation = {
-        id: nextId('txt'),
-        kind: 'text',
-        text: trimmed,
-        x: pendingTextPoint.x,
-        y: pendingTextPoint.y,
-        fontSize,
-        color: activeColor,
-        alpha: 1,
-      };
-      setAnnotations((prev) => [...prev, ann]);
-      setSelectedId(ann.id);
+      const baseW = imageSize?.width ?? 1000;
+      const fontSize = Math.max(20, Math.round(baseW * 0.03));
+
+      if (textModalKind === 'speech') {
+        const bubbleW = Math.max(
+          180,
+          Math.min(baseW * 0.36, trimmed.length * fontSize * 0.65 + 48)
+        );
+        const bubbleH = Math.max(76, fontSize * 2.4);
+        const bubble: SpeechBubbleAnnotation = {
+          id: nextId('sp'),
+          kind: 'speech',
+          x: pendingTextPoint.x,
+          y: pendingTextPoint.y,
+          w: bubbleW,
+          h: bubbleH,
+          tailX: pendingTextPoint.x + bubbleW * 0.25,
+          tailY: pendingTextPoint.y + bubbleH + 28,
+          text: trimmed,
+          fontSize,
+          color: activeColor,
+          filled: shapeFilled,
+        };
+        setAnnotations((prev) => [...prev, bubble]);
+        setSelectedId(bubble.id);
+      } else {
+        const ann: TextAnnotation = {
+          id: nextId('txt'),
+          kind: 'text',
+          text: trimmed,
+          x: pendingTextPoint.x,
+          y: pendingTextPoint.y,
+          fontSize,
+          color: activeColor,
+          alpha: 1,
+        };
+        setAnnotations((prev) => [...prev, ann]);
+        setSelectedId(ann.id);
+      }
     }
 
     setTextModalVisible(false);
@@ -880,38 +1497,73 @@ export default function EditorScreen() {
     setTextInputValue('');
   };
 
-  const navigateWithResult = (outputUri: string) => {
+  const navigateWithResult = (outputUri?: string | null) => {
+    const safeUri = outputUri && outputUri.trim().length > 0 ? outputUri : currentUri;
+    const routeParams = route.params as {
+      caseId?: string;
+      draftKey?: string;
+      newCaseSessionId?: string;
+    };
+
     if (photoId) {
       navigation.navigate({
         name: 'Submission',
         params: {
           caseId,
-          address,
+          draftKey: routeParams.draftKey,
+          newCaseSessionId: routeParams.newCaseSessionId,
           editedPhotoId: photoId,
-          editedUri: outputUri,
-          editedAnnotations: annotations,
+          editedUri: safeUri,
+          editedAnnotations: annotations as unknown as BaseAnnotation[],
         },
         merge: true,
       });
     } else {
-      navigation.navigate('Preview', { editedUri: outputUri, caseId });
+      navigation.navigate('Preview', { editedUri: safeUri, caseId });
     }
   };
 
-  const handleDone = async () => {
-    if (!imageSize) return;
-    setProcessing(true);
-    try {
-      // Clear selection handles before capturing/rendering
-      setSelectedId(null);
+  const uriToDataUrl = async (uri: string): Promise<string | null> => {
+    if (uri.startsWith('data:')) return uri;
 
-      // Path 1: Skia offscreen full-res render
+    if (Platform.OS === 'web' && typeof fetch !== 'undefined') {
+      try {
+        const res = await fetch(uri);
+        const blob = await res.blob();
+        return await new Promise<string | null>((resolve) => {
+          const reader = new FileReader();
+          reader.onloadend = () =>
+            resolve(typeof reader.result === 'string' ? reader.result : null);
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(blob);
+        });
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
+  };
+
+  const handleDone = async () => {
+    const targetSize = imageSize ?? { width: 1200, height: 900 };
+    setProcessing(true);
+
+    try {
+      setSelectedId(null);
+      setCropRect(null);
+
       if (skiaImage && isSkiaAvailable()) {
-        const surface = Skia.Surface.MakeRaster(imageSize.width, imageSize.height);
+        const surface = Skia.Surface.MakeRaster(targetSize.width, targetSize.height);
         if (surface) {
           const canvas = surface.getCanvas();
           canvas.clear(Skia.Color('#000000'));
-          canvas.drawImage(skiaImage, 0, 0);
+          canvas.drawImageRect(
+            skiaImage,
+            Skia.XYWHRect(0, 0, skiaImage.width(), skiaImage.height()),
+            Skia.XYWHRect(0, 0, targetSize.width, targetSize.height),
+            Skia.Paint()
+          );
 
           for (const ann of annotations) {
             if (ann.kind === 'blur') {
@@ -921,12 +1573,41 @@ export default function EditorScreen() {
               blurPaint.setImageFilter(
                 Skia.ImageFilter.MakeBlur(ann.sigma, ann.sigma, TileMode.Clamp, null)
               );
-              canvas.drawImage(skiaImage, 0, 0, blurPaint);
+              canvas.drawImageRect(
+                skiaImage,
+                Skia.XYWHRect(0, 0, skiaImage.width(), skiaImage.height()),
+                Skia.XYWHRect(0, 0, targetSize.width, targetSize.height),
+                blurPaint
+              );
               const veilPaint = Skia.Paint();
               veilPaint.setColor(Skia.Color('#FFFFFF'));
-              veilPaint.setAlphaf(0.12);
+              veilPaint.setAlphaf(0.14);
               canvas.drawRect(Skia.XYWHRect(ann.x, ann.y, ann.w, ann.h), veilPaint);
               canvas.restore();
+            } else if (ann.kind === 'rect') {
+              const paint = Skia.Paint();
+              paint.setColor(Skia.Color(ann.color));
+              paint.setAntiAlias(true);
+              if (ann.filled) {
+                paint.setStyle(PaintStyle.Fill);
+                paint.setAlphaf(0.35);
+              } else {
+                paint.setStyle(PaintStyle.Stroke);
+                paint.setStrokeWidth(ann.strokeWidth);
+              }
+              canvas.drawRect(Skia.XYWHRect(ann.x, ann.y, ann.w, ann.h), paint);
+            } else if (ann.kind === 'circle') {
+              const paint = Skia.Paint();
+              paint.setColor(Skia.Color(ann.color));
+              paint.setAntiAlias(true);
+              if (ann.filled) {
+                paint.setStyle(PaintStyle.Fill);
+                paint.setAlphaf(0.35);
+              } else {
+                paint.setStyle(PaintStyle.Stroke);
+                paint.setStrokeWidth(ann.strokeWidth);
+              }
+              canvas.drawOval(Skia.XYWHRect(ann.x, ann.y, ann.w, ann.h), paint);
             } else if (ann.kind === 'arrow') {
               const headLen = Math.max(20, ann.width * 4.5);
               const headW = Math.max(14, ann.width * 3.2);
@@ -969,73 +1650,81 @@ export default function EditorScreen() {
                 });
                 builder.addText(ann.text);
                 const paragraph = builder.build();
-                paragraph.layout(imageSize.width - ann.x);
+                paragraph.layout(Math.max(100, targetSize.width - ann.x));
                 paragraph.paint(canvas, ann.x, ann.y);
               } catch {
-                // ignore if system font manager unavailable
+                // ignore if paragraph font unavailable
               }
             }
           }
 
           const snapshot = surface.makeImageSnapshot();
-          let base64 = await snapshot.encodeToBase64();
+          let base64 = snapshot ? await snapshot.encodeToBase64() : '';
 
-          const textAnnotations = annotations.filter(
-            (a): a is TextAnnotation => a.kind === 'text'
-          );
-          if (Platform.OS === 'web' && textAnnotations.length > 0) {
-            base64 = await compositeTextOnWeb(
-              `data:image/png;base64,${base64}`,
-              imageSize.width,
-              imageSize.height,
-              textAnnotations
+          if (base64) {
+            const overlayTexts = annotations.filter(
+              (a): a is TextAnnotation | SpeechBubbleAnnotation =>
+                a.kind === 'text' || a.kind === 'speech'
             );
-          }
+            if (Platform.OS === 'web' && overlayTexts.length > 0) {
+              base64 = await compositeTextOnWeb(
+                `data:image/png;base64,${base64}`,
+                targetSize.width,
+                targetSize.height,
+                overlayTexts
+              );
+            }
 
-          let outputUri: string;
-          if (Platform.OS === 'web') {
-            outputUri = `data:image/png;base64,${base64}`;
-          } else {
-            const dir =
-              (FileSystem as unknown as { cacheDir?: string }).cacheDir ??
-              (FileSystem as unknown as { documentDirectory?: string }).documentDirectory ??
-              '';
-            outputUri = `${dir}edited_${Date.now()}.png`;
-            await FileSystem.writeAsStringAsync(outputUri, base64, {
-              encoding: 'base64',
-            });
-          }
+            const cacheDir =
+              (FileSystem as unknown as { cacheDir?: string }).cacheDir ?? '';
+            const documentDir =
+              (FileSystem as unknown as { documentDirectory?: string })
+                .documentDirectory ?? '';
+            const dir = cacheDir || documentDir || '';
+            if (dir) {
+              const outputUri = `${dir}edited_${Date.now()}.png`;
+              await FileSystem.writeAsStringAsync(outputUri, base64, {
+                encoding: 'base64',
+              });
+              navigateWithResult(outputUri);
+              return;
+            }
 
-          navigateWithResult(outputUri);
+            if (Platform.OS === 'web') {
+              navigateWithResult(`data:image/png;base64,${base64}`);
+              return;
+            }
+          }
+        }
+      }
+
+      if (Platform.OS === 'web') {
+        const safeSrc = (await uriToDataUrl(currentUri)) || currentUri;
+        const rendered = await renderAnnotationsOnWebCanvas(
+          safeSrc,
+          targetSize.width,
+          targetSize.height,
+          annotations
+        );
+        navigateWithResult(rendered || safeSrc || currentUri);
+        return;
+      }
+
+      if (shotRef.current) {
+        const uri = await captureRef(shotRef as React.RefObject<React.Component>, {
+          format: 'jpg',
+          quality: 0.85,
+        });
+        if (uri) {
+          navigateWithResult(uri);
           return;
         }
       }
 
-      // Path 2: Fallback full-res HTML5 canvas burn-in on Web
-      if (Platform.OS === 'web') {
-        const rendered = await renderAnnotationsOnWebCanvas(
-          imageUri,
-          imageSize.width,
-          imageSize.height,
-          annotations
-        );
-        navigateWithResult(rendered || imageUri);
-        return;
-      }
-
-      // Path 3: Fallback view-shot capture on Native
-      if (shotRef.current) {
-        const uri = await captureRef(shotRef as React.RefObject<React.Component>, {
-          format: 'png',
-          quality: 0.95,
-        });
-        navigateWithResult(uri);
-        return;
-      }
-
-      navigateWithResult(imageUri);
+      navigateWithResult(currentUri);
     } catch (error) {
       showAlert('Render failed', error instanceof Error ? error.message : String(error));
+      navigateWithResult(currentUri);
     } finally {
       setProcessing(false);
     }
@@ -1151,14 +1840,82 @@ export default function EditorScreen() {
     );
   };
 
-  const renderSkiaAnnotation = (ann: Annotation, isDraft = false) => {
+  const renderSkiaShape = (
+    ann: RectShapeAnnotation | CircleShapeAnnotation,
+    isDraft = false
+  ) => {
+    if (!display) return null;
+    const { x: vx, y: vy } = toView(display, ann.x, ann.y);
+    const vw = ann.w * display.scale;
+    const vh = ann.h * display.scale;
+    const sw = Math.max(2.5, ann.strokeWidth * display.scale);
+    const selected = selectedId === ann.id && !isDraft;
+
+    return (
+      <Group key={ann.id} opacity={isDraft ? 0.85 : 1}>
+        {ann.kind === 'rect' ? (
+          <>
+            {ann.filled && (
+              <Rect x={vx} y={vy} width={vw} height={vh} color={ann.color} opacity={0.35} />
+            )}
+            <Rect
+              x={vx}
+              y={vy}
+              width={vw}
+              height={vh}
+              style="stroke"
+              strokeWidth={sw}
+              color={ann.color}
+            />
+          </>
+        ) : (
+          <>
+            {ann.filled && (
+              <Path
+                path={(() => {
+                  const b = Skia.PathBuilder.Make();
+                  b.addOval(Skia.XYWHRect(vx, vy, vw, vh));
+                  return b.build();
+                })()}
+                style="fill"
+                color={ann.color}
+                opacity={0.35}
+              />
+            )}
+            <Path
+              path={(() => {
+                const b = Skia.PathBuilder.Make();
+                b.addOval(Skia.XYWHRect(vx, vy, vw, vh));
+                return b.build();
+              })()}
+              style="stroke"
+              strokeWidth={sw}
+              color={ann.color}
+            />
+          </>
+        )}
+        {selected &&
+          [
+            { x: vx - 4, y: vy - 4 },
+            { x: vx + vw - 4, y: vy - 4 },
+            { x: vx - 4, y: vy + vh - 4 },
+            { x: vx + vw - 4, y: vy + vh - 4 },
+          ].map((corner, idx) => (
+            <Rect key={idx} x={corner.x} y={corner.y} width={8} height={8} color="#FFFFFF" />
+          ))}
+      </Group>
+    );
+  };
+
+  const renderSkiaAnnotation = (ann: ExtendedAnnotation, isDraft = false) => {
     if (ann.kind === 'blur') return renderSkiaBlur(ann, isDraft);
     if (ann.kind === 'arrow') return renderSkiaArrow(ann, isDraft);
     if (ann.kind === 'highlighter') return renderSkiaHighlighter(ann, isDraft);
+    if (ann.kind === 'rect' || ann.kind === 'circle') return renderSkiaShape(ann, isDraft);
     return null;
   };
 
-  const renderSvgAnnotation = (ann: Annotation, isDraft = false) => {
+  const renderSvgAnnotation = (ann: ExtendedAnnotation, isDraft = false) => {
     if (!display) return null;
     if (ann.kind === 'blur') {
       const { x: vx, y: vy } = toView(display, ann.x, ann.y);
@@ -1183,14 +1940,52 @@ export default function EditorScreen() {
               { x: vx - 4, y: vy + vh - 4 },
               { x: vx + vw - 4, y: vy + vh - 4 },
             ].map((corner, idx) => (
-              <SvgRect
-                key={idx}
-                x={corner.x}
-                y={corner.y}
-                width={8}
-                height={8}
-                fill="#FFFFFF"
-              />
+              <SvgRect key={idx} x={corner.x} y={corner.y} width={8} height={8} fill="#FFFFFF" />
+            ))}
+        </React.Fragment>
+      );
+    }
+    if (ann.kind === 'rect' || ann.kind === 'circle') {
+      const { x: vx, y: vy } = toView(display, ann.x, ann.y);
+      const vw = ann.w * display.scale;
+      const vh = ann.h * display.scale;
+      const sw = Math.max(2.5, ann.strokeWidth * display.scale);
+      const selected = selectedId === ann.id && !isDraft;
+      return (
+        <React.Fragment key={ann.id}>
+          {ann.kind === 'rect' ? (
+            <SvgRect
+              x={vx}
+              y={vy}
+              width={vw}
+              height={vh}
+              fill={ann.filled ? ann.color : 'none'}
+              fillOpacity={ann.filled ? 0.35 : 0}
+              stroke={ann.color}
+              strokeWidth={sw}
+              opacity={isDraft ? 0.85 : 1}
+            />
+          ) : (
+            <SvgEllipse
+              cx={vx + vw / 2}
+              cy={vy + vh / 2}
+              rx={vw / 2}
+              ry={vh / 2}
+              fill={ann.filled ? ann.color : 'none'}
+              fillOpacity={ann.filled ? 0.35 : 0}
+              stroke={ann.color}
+              strokeWidth={sw}
+              opacity={isDraft ? 0.85 : 1}
+            />
+          )}
+          {selected &&
+            [
+              { x: vx - 4, y: vy - 4 },
+              { x: vx + vw - 4, y: vy - 4 },
+              { x: vx - 4, y: vy + vh - 4 },
+              { x: vx + vw - 4, y: vy + vh - 4 },
+            ].map((corner, idx) => (
+              <SvgRect key={idx} x={corner.x} y={corner.y} width={8} height={8} fill="#FFFFFF" />
             ))}
         </React.Fragment>
       );
@@ -1227,8 +2022,22 @@ export default function EditorScreen() {
           />
           {selected && (
             <>
-              <SvgCircle cx={p1.x} cy={p1.y} r={5} fill={ann.color} stroke="#FFFFFF" strokeWidth={2} />
-              <SvgCircle cx={p2.x} cy={p2.y} r={5} fill={ann.color} stroke="#FFFFFF" strokeWidth={2} />
+              <SvgCircle
+                cx={p1.x}
+                cy={p1.y}
+                r={5}
+                fill={ann.color}
+                stroke="#FFFFFF"
+                strokeWidth={2}
+              />
+              <SvgCircle
+                cx={p2.x}
+                cy={p2.y}
+                r={5}
+                fill={ann.color}
+                stroke="#FFFFFF"
+                strokeWidth={2}
+              />
             </>
           )}
         </React.Fragment>
@@ -1258,6 +2067,9 @@ export default function EditorScreen() {
   const textAnnotations = annotations.filter(
     (a): a is TextAnnotation => a.kind === 'text'
   );
+  const speechAnnotations = annotations.filter(
+    (a): a is SpeechBubbleAnnotation => a.kind === 'speech'
+  );
   const allAnnotationsWithDraft = draft ? [...annotations, draft] : annotations;
   const useSkiaCanvas = Boolean(skiaImage && isSkiaAvailable());
 
@@ -1267,40 +2079,45 @@ export default function EditorScreen() {
 
       <SafeAreaView edges={['top']} style={styles.topSafe}>
         <View style={styles.topBar}>
-          <TouchableOpacity onPress={() => navigation.goBack()} style={styles.cancelBtn}>
+          <TouchableOpacity
+            onPress={() => navigation.navigate('Submission')}
+            style={styles.cancelBtn}
+          >
             <Text style={styles.cancelText}>Cancel</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[styles.doneBtn, (processing || !imageSize) && styles.disabled]}
-            onPress={handleDone}
-            disabled={processing || !imageSize}
-          >
-            {processing ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <Text style={styles.doneText}>Done</Text>
+          <View style={styles.topRightGroup}>
+            {showShapeFillToggle && (
+              <TouchableOpacity
+                style={[styles.fillPill, effectiveShapeFilled && styles.fillPillActive]}
+                onPress={handleToggleFillOption}
+              >
+                <Text
+                  style={[styles.fillPillText, effectiveShapeFilled && styles.fillPillTextActive]}
+                >
+                  {effectiveShapeFilled ? 'Filled' : 'Fill'}
+                </Text>
+              </TouchableOpacity>
             )}
-          </TouchableOpacity>
-        </View>
 
-        <View style={styles.subBar}>
-          {selectedId ? (
-            <TouchableOpacity style={styles.deletePill} onPress={handleDeleteSelected}>
-              <Text style={styles.deletePillText}>Delete Selected</Text>
-            </TouchableOpacity>
-          ) : (
-            <View />
-          )}
-
-          <TouchableOpacity
-            style={[styles.undoBtn, undoStack.length === 0 && styles.disabled]}
-            onPress={handleUndo}
-            disabled={undoStack.length === 0}
-          >
-            <UndoIcon size={16} color="#E5E7EB" />
-            <Text style={styles.undoText}>Undo</Text>
-          </TouchableOpacity>
+            {cropRect ? (
+              <TouchableOpacity style={styles.applyCropBtn} onPress={handleApplyCrop}>
+                <Text style={styles.applyCropText}>Apply Crop</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={[styles.doneBtn, (processing || !imageSize) && styles.disabled]}
+                onPress={handleDone}
+                disabled={processing || !imageSize}
+              >
+                {processing ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.doneText}>Done</Text>
+                )}
+              </TouchableOpacity>
+            )}
+          </View>
         </View>
       </SafeAreaView>
 
@@ -1310,10 +2127,9 @@ export default function EditorScreen() {
         style={styles.canvasWrapper}
         onLayout={onCanvasLayout}
       >
-        {/* Always show RNImage immediately as background — Skia overlay renders on top when available */}
         {!useSkiaCanvas && (
           <RNImage
-            source={{ uri: imageUri }}
+            source={{ uri: currentUri }}
             style={
               display
                 ? {
@@ -1358,7 +2174,78 @@ export default function EditorScreen() {
           )
         )}
 
-        {/* Text annotations overlay */}
+        {display && speechAnnotations.length > 0 && (
+          <Svg
+            style={StyleSheet.absoluteFill}
+            width={canvasSize.width}
+            height={canvasSize.height}
+            pointerEvents="none"
+          >
+            {speechAnnotations.map((sp) => {
+              const p = toView(display, sp.x, sp.y);
+              const t = toView(display, sp.tailX, sp.tailY);
+              const vw = sp.w * display.scale;
+              const vh = sp.h * display.scale;
+              const dPath = buildSpeechBubbleSvgPath(p.x, p.y, vw, vh, t.x, t.y, 12);
+              return (
+                <React.Fragment key={sp.id}>
+                  <SvgPath
+                    d={dPath}
+                    fill={sp.filled ? sp.color : '#FFFFFF'}
+                    fillOpacity={sp.filled ? 0.92 : 0.94}
+                    stroke={sp.color}
+                    strokeWidth={2.5}
+                  />
+                  {selectedId === sp.id && (
+                    <SvgCircle
+                      cx={t.x}
+                      cy={t.y}
+                      r={5}
+                      fill="#3B82F6"
+                      stroke="#FFFFFF"
+                      strokeWidth={2}
+                    />
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </Svg>
+        )}
+
+        {display &&
+          speechAnnotations.map((sp) => {
+            const p = toView(display, sp.x, sp.y);
+            const vw = sp.w * display.scale;
+            const vh = sp.h * display.scale;
+            return (
+              <View
+                key={`${sp.id}_label`}
+                pointerEvents="none"
+                style={{
+                  position: 'absolute',
+                  left: p.x + 8,
+                  top: p.y + 6,
+                  width: Math.max(20, vw - 16),
+                  height: Math.max(20, vh - 12),
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                }}
+              >
+                <Text
+                  numberOfLines={3}
+                  style={{
+                    color: sp.filled ? '#FFFFFF' : '#111827',
+                    fontSize: Math.max(12, sp.fontSize * display.scale * 0.72),
+                    fontWeight: '700',
+                    textAlign: 'center',
+                  }}
+                >
+                  {sp.text}
+                </Text>
+              </View>
+            );
+          })}
+
         {display &&
           textAnnotations.map((ann) => {
             const pos = toView(display, ann.x, ann.y);
@@ -1392,8 +2279,44 @@ export default function EditorScreen() {
             );
           })}
 
-        {/* Unified Touch/Mouse Responder Layer */}
+        {display && cropRect && (
+          <Svg
+            style={StyleSheet.absoluteFill}
+            width={canvasSize.width}
+            height={canvasSize.height}
+            pointerEvents="none"
+          >
+            {(() => {
+              const p = toView(display, cropRect.x, cropRect.y);
+              const vw = cropRect.w * display.scale;
+              const vh = cropRect.h * display.scale;
+              return (
+                <>
+                  <SvgRect
+                    x={p.x}
+                    y={p.y}
+                    width={vw}
+                    height={vh}
+                    fill="rgba(59, 130, 246, 0.14)"
+                    stroke="#3B82F6"
+                    strokeWidth={2}
+                  />
+                  {[
+                    { x: p.x - 5, y: p.y - 5 },
+                    { x: p.x + vw - 5, y: p.y - 5 },
+                    { x: p.x - 5, y: p.y + vh - 5 },
+                    { x: p.x + vw - 5, y: p.y + vh - 5 },
+                  ].map((c, idx) => (
+                    <SvgRect key={idx} x={c.x} y={c.y} width={10} height={10} fill="#3B82F6" />
+                  ))}
+                </>
+              );
+            })()}
+          </Svg>
+        )}
+
         <View
+          ref={responderRef}
           style={StyleSheet.absoluteFill}
           onStartShouldSetResponder={() => true}
           onMoveShouldSetResponder={() => true}
@@ -1412,10 +2335,7 @@ export default function EditorScreen() {
         {loadFailed && !imageLoading && (
           <View style={styles.loadingOverlay}>
             <Text style={styles.errorText}>Unable to load photograph.</Text>
-            <TouchableOpacity
-              style={styles.retryBtn}
-              onPress={() => navigation.goBack()}
-            >
+            <TouchableOpacity style={styles.retryBtn} onPress={() => navigation.goBack()}>
               <Text style={styles.retryBtnText}>Go Back</Text>
             </TouchableOpacity>
           </View>
@@ -1438,65 +2358,197 @@ export default function EditorScreen() {
         )}
       </View>
 
-      <SafeAreaView edges={['bottom']} style={styles.bottomSafe}>
-        <View style={styles.toolbar}>
-          <TouchableOpacity style={styles.toolBtn} onPress={() => selectTool('blur')}>
-            <BlurBoxToolIcon
-              size={22}
-              color={mode === 'blur' ? '#3B82F6' : '#D1D5DB'}
-            />
-            <Text style={[styles.toolLabel, mode === 'blur' && styles.toolLabelActive]}>
-              Blur Box
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity style={styles.toolBtn} onPress={() => selectTool('arrow')}>
-            <ArrowToolIcon
-              size={22}
-              color={mode === 'arrow' ? '#3B82F6' : '#D1D5DB'}
-            />
-            <Text style={[styles.toolLabel, mode === 'arrow' && styles.toolLabelActive]}>
-              Arrow
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.toolBtn}
-            onPress={() => selectTool('highlighter')}
-          >
-            <HighlighterToolIcon
-              size={22}
-              color={mode === 'highlighter' ? '#3B82F6' : '#D1D5DB'}
-            />
-            <Text
-              style={[
-                styles.toolLabel,
-                mode === 'highlighter' && styles.toolLabelActive,
-              ]}
+      <SafeAreaView edges={['bottom']} style={styles.bottomDockWrapper}>
+        {toolsExpanded && (
+          <View style={styles.carouselContainer}>
+            <TouchableOpacity
+              style={styles.pagerBtn}
+              onPress={() => scrollCarouselBy(-CAROUSEL_STEP_PX)}
+              accessibilityLabel="Previous tools"
             >
-              Highlighter
-            </Text>
-          </TouchableOpacity>
+              <Text style={styles.pagerArrow}>{'‹'}</Text>
+            </TouchableOpacity>
 
-          <TouchableOpacity style={styles.toolBtn} onPress={() => selectTool('text')}>
-            <TextToolIcon
-              size={22}
-              color={mode === 'text' ? '#3B82F6' : '#D1D5DB'}
-            />
-            <Text style={[styles.toolLabel, mode === 'text' && styles.toolLabelActive]}>
-              Text
-            </Text>
-          </TouchableOpacity>
+            <ScrollView
+              ref={carouselRef}
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              decelerationRate="fast"
+              scrollEventThrottle={16}
+              onScroll={(e) => {
+                carouselScrollX.current = e.nativeEvent.contentOffset.x;
+              }}
+              contentContainerStyle={styles.carouselTrack}
+            >
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('blur')}>
+                <View style={[styles.circleBtn, mode === 'blur' && styles.circleBtnActive]}>
+                  <BlurBoxToolIcon size={18} color="#111827" />
+                </View>
+                <Text style={[styles.toolCaption, mode === 'blur' && styles.toolCaptionActive]}>
+                  blur
+                </Text>
+              </TouchableOpacity>
 
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('arrow')}>
+                <View style={[styles.circleBtn, mode === 'arrow' && styles.circleBtnActive]}>
+                  <ArrowToolIcon size={18} color="#111827" />
+                </View>
+                <Text style={[styles.toolCaption, mode === 'arrow' && styles.toolCaptionActive]}>
+                  arrow
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('highlighter')}>
+                <View style={[styles.circleBtn, mode === 'highlighter' && styles.circleBtnActive]}>
+                  <HighlighterToolIcon size={18} color="#111827" />
+                </View>
+                <Text
+                  style={[styles.toolCaption, mode === 'highlighter' && styles.toolCaptionActive]}
+                >
+                  highlighter
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('text')}>
+                <View style={[styles.circleBtn, mode === 'text' && styles.circleBtnActive]}>
+                  <TextToolIcon size={18} color="#111827" />
+                </View>
+                <Text style={[styles.toolCaption, mode === 'text' && styles.toolCaptionActive]}>
+                  text
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.toolItem}
+                onPress={() => setColorPickerOpen((open) => !open)}
+              >
+                <View
+                  style={[
+                    styles.circleBtn,
+                    colorPickerOpen && styles.circleBtnActive,
+                    { borderWidth: 2.5, borderColor: activeColor },
+                  ]}
+                >
+                  <ColorPickerToolIcon size={18} />
+                </View>
+                <Text style={[styles.toolCaption, colorPickerOpen && styles.toolCaptionActive]}>
+                  color
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('crop')}>
+                <View style={[styles.circleBtn, mode === 'crop' && styles.circleBtnActive]}>
+                  <Text style={styles.glyphDark}>✂</Text>
+                </View>
+                <Text style={[styles.toolCaption, mode === 'crop' && styles.toolCaptionActive]}>
+                  crop
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('rect')}>
+                <View style={[styles.circleBtn, mode === 'rect' && styles.circleBtnActive]}>
+                  <View
+                    style={[
+                      styles.miniRectGlyph,
+                      { borderColor: activeColor },
+                      shapeFilled && { backgroundColor: activeColor },
+                    ]}
+                  />
+                </View>
+                <Text style={[styles.toolCaption, mode === 'rect' && styles.toolCaptionActive]}>
+                  rect
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('circle')}>
+                <View style={[styles.circleBtn, mode === 'circle' && styles.circleBtnActive]}>
+                  <View
+                    style={[
+                      styles.miniCircleGlyph,
+                      { borderColor: activeColor },
+                      shapeFilled && { backgroundColor: activeColor },
+                    ]}
+                  />
+                </View>
+                <Text style={[styles.toolCaption, mode === 'circle' && styles.toolCaptionActive]}>
+                  circle
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.toolItem} onPress={() => selectTool('speech')}>
+                <View style={[styles.circleBtn, mode === 'speech' && styles.circleBtnActive]}>
+                  <Text style={styles.glyphDark}>💬</Text>
+                </View>
+                <Text style={[styles.toolCaption, mode === 'speech' && styles.toolCaptionActive]}>
+                  speech
+                </Text>
+              </TouchableOpacity>
+            </ScrollView>
+
+            <TouchableOpacity
+              style={styles.pagerBtn}
+              onPress={() => scrollCarouselBy(CAROUSEL_STEP_PX)}
+              accessibilityLabel="Next tools"
+            >
+              <Text style={styles.pagerArrow}>{'›'}</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        <View style={styles.plusFabWrapper} pointerEvents="box-none">
           <TouchableOpacity
-            style={styles.toolBtn}
-            onPress={() => setColorPickerOpen((open) => !open)}
+            style={[styles.plusFab, toolsExpanded && styles.plusFabExpanded]}
+            onPress={() => {
+              setColorPickerOpen(false);
+              setToolsExpanded((prev) => !prev);
+            }}
+            accessibilityLabel="Toggle editor tools"
           >
-            <ColorPickerToolIcon size={22} />
-            <Text style={[styles.toolLabel, colorPickerOpen && styles.toolLabelActive]}>
-              Color Picker
-            </Text>
+            <Text style={styles.plusFabText}>{toolsExpanded ? '×' : '+'}</Text>
           </TouchableOpacity>
+        </View>
+
+        <View style={styles.actionBar}>
+          <View style={styles.actionSide}>
+            <TouchableOpacity
+              style={styles.actionIconBtn}
+              onPress={handleEditButtonPress}
+              accessibilityLabel="Edit selected annotation"
+            >
+              <EditActionIcon color={mode === 'select' ? '#1D6FF2' : '#111827'} />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.actionIconBtn, !selectedId && styles.disabled]}
+              onPress={handleDeleteSelected}
+              disabled={!selectedId}
+              accessibilityLabel="Delete selected annotation"
+            >
+              <DeleteActionIcon color="#111827" />
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.centerSpacer} />
+
+          <View style={styles.actionSide}>
+            <TouchableOpacity
+              style={[styles.actionIconBtn, redoStack.length === 0 && styles.disabled]}
+              onPress={handleRedo}
+              disabled={redoStack.length === 0}
+              accessibilityLabel="Redo"
+            >
+              <RedoIcon color="#111827" />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.actionIconBtn, undoStack.length === 0 && styles.disabled]}
+              onPress={handleUndo}
+              disabled={undoStack.length === 0}
+              accessibilityLabel="Undo"
+            >
+              <UndoIcon size={20} color="#111827" />
+            </TouchableOpacity>
+          </View>
         </View>
       </SafeAreaView>
 
@@ -1508,7 +2560,13 @@ export default function EditorScreen() {
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Add Label Text</Text>
+            <Text style={styles.modalTitle}>
+              {editingTextId
+                ? 'Edit Text'
+                : textModalKind === 'speech'
+                ? 'Speech Bubble Text'
+                : 'Add Label Text'}
+            </Text>
             <TextInput
               style={styles.modalInput}
               placeholder="Enter annotation text..."
@@ -1525,7 +2583,7 @@ export default function EditorScreen() {
                 <Text style={styles.modalCancelText}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.modalSave} onPress={handleConfirmText}>
-                <Text style={styles.modalSaveText}>Add</Text>
+                <Text style={styles.modalSaveText}>{editingTextId ? 'Save' : 'Add'}</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1539,7 +2597,7 @@ async function compositeTextOnWeb(
   baseDataUrl: string,
   width: number,
   height: number,
-  texts: TextAnnotation[]
+  items: Array<TextAnnotation | SpeechBubbleAnnotation>
 ): Promise<string> {
   const g = globalThis as unknown as WebGlobals;
   if (!g.Image || !g.document) {
@@ -1560,13 +2618,42 @@ async function compositeTextOnWeb(
         return;
       }
       ctx.drawImage(img, 0, 0, width, height);
-      for (const t of texts) {
-        ctx.font = `700 ${t.fontSize}px sans-serif`;
-        ctx.fillStyle = t.color;
-        ctx.textBaseline = 'top';
-        ctx.shadowColor = 'rgba(0,0,0,0.6)';
-        ctx.shadowBlur = 4;
-        ctx.fillText(t.text, t.x, t.y);
+      for (const item of items) {
+        if (item.kind === 'speech') {
+          ctx.save();
+          ctx.fillStyle = item.filled ? item.color : 'rgba(255,255,255,0.94)';
+          ctx.strokeStyle = item.color;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.rect(item.x, item.y, item.w, item.h);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(item.x + item.w * 0.2, item.y + item.h);
+          ctx.lineTo(item.tailX, item.tailY);
+          ctx.lineTo(item.x + item.w * 0.35, item.y + item.h);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.font = `700 ${Math.round(item.fontSize * 0.72)}px sans-serif`;
+          ctx.fillStyle = item.filled ? '#FFFFFF' : '#111827';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(item.text, item.x + item.w / 2, item.y + item.h / 2);
+          ctx.restore();
+        } else {
+          ctx.save();
+          ctx.font = `700 ${item.fontSize}px sans-serif`;
+          ctx.fillStyle = item.color;
+          ctx.textBaseline = 'top';
+          ctx.textAlign = 'left';
+          ctx.shadowColor = 'rgba(0,0,0,0.6)';
+          ctx.shadowBlur = 4;
+          ctx.fillText(item.text, item.x, item.y);
+          ctx.restore();
+        }
       }
       const out = canvas.toDataURL('image/png');
       resolve(out.replace(/^data:image\/png;base64,/, ''));
@@ -1580,7 +2667,7 @@ async function renderAnnotationsOnWebCanvas(
   uri: string,
   width: number,
   height: number,
-  annotations: Annotation[]
+  annotations: ExtendedAnnotation[]
 ): Promise<string | null> {
   const g = globalThis as unknown as WebGlobals;
   if (!g.Image || !g.document) return null;
@@ -1612,6 +2699,64 @@ async function renderAnnotationsOnWebCanvas(
           ctx.filter = 'none';
           ctx.fillStyle = 'rgba(255,255,255,0.14)';
           ctx.fillRect(ann.x, ann.y, ann.w, ann.h);
+          ctx.restore();
+        } else if (ann.kind === 'rect') {
+          ctx.save();
+          ctx.strokeStyle = ann.color;
+          ctx.fillStyle = ann.color;
+          ctx.lineWidth = ann.strokeWidth;
+          if (ann.filled) {
+            ctx.globalAlpha = 0.35;
+            ctx.fillRect(ann.x, ann.y, ann.w, ann.h);
+            ctx.globalAlpha = 1;
+          }
+          ctx.strokeRect(ann.x, ann.y, ann.w, ann.h);
+          ctx.restore();
+        } else if (ann.kind === 'circle') {
+          ctx.save();
+          ctx.strokeStyle = ann.color;
+          ctx.fillStyle = ann.color;
+          ctx.lineWidth = ann.strokeWidth;
+          ctx.beginPath();
+          ctx.ellipse(
+            ann.x + ann.w / 2,
+            ann.y + ann.h / 2,
+            ann.w / 2,
+            ann.h / 2,
+            0,
+            0,
+            Math.PI * 2
+          );
+          if (ann.filled) {
+            ctx.globalAlpha = 0.35;
+            ctx.fill();
+            ctx.globalAlpha = 1;
+          }
+          ctx.stroke();
+          ctx.restore();
+        } else if (ann.kind === 'speech') {
+          ctx.save();
+          ctx.fillStyle = ann.filled ? ann.color : 'rgba(255,255,255,0.94)';
+          ctx.strokeStyle = ann.color;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.rect(ann.x, ann.y, ann.w, ann.h);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(ann.x + ann.w * 0.2, ann.y + ann.h);
+          ctx.lineTo(ann.tailX, ann.tailY);
+          ctx.lineTo(ann.x + ann.w * 0.35, ann.y + ann.h);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.font = `700 ${Math.round(ann.fontSize * 0.72)}px sans-serif`;
+          ctx.fillStyle = ann.filled ? '#FFFFFF' : '#111827';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(ann.text, ann.x + ann.w / 2, ann.y + ann.h / 2);
           ctx.restore();
         } else if (ann.kind === 'arrow') {
           const headLen = Math.max(20, ann.width * 4.5);
@@ -1660,6 +2805,7 @@ async function renderAnnotationsOnWebCanvas(
           ctx.font = `700 ${ann.fontSize}px sans-serif`;
           ctx.fillStyle = ann.color;
           ctx.textBaseline = 'top';
+          ctx.textAlign = 'left';
           ctx.shadowColor = 'rgba(0,0,0,0.6)';
           ctx.shadowBlur = 4;
           ctx.fillText(ann.text, ann.x, ann.y);
@@ -1694,6 +2840,31 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     paddingBottom: 8,
   },
+  topRightGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  fillPill: {
+    backgroundColor: '#27272A',
+    borderWidth: 1,
+    borderColor: '#52525B',
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  fillPillActive: {
+    backgroundColor: '#FACC15',
+    borderColor: '#FACC15',
+  },
+  fillPillText: {
+    color: '#E5E7EB',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  fillPillTextActive: {
+    color: '#111827',
+  },
   cancelBtn: {
     paddingVertical: 6,
     paddingHorizontal: 4,
@@ -1716,40 +2887,19 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
   },
-  subBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 10,
+  applyCropBtn: {
+    backgroundColor: '#1D6FF2',
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
   },
-  undoBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingVertical: 4,
-    paddingHorizontal: 6,
-  },
-  undoText: {
-    color: '#E5E7EB',
-    fontSize: 13.5,
-    fontWeight: '500',
-  },
-  deletePill: {
-    backgroundColor: 'rgba(220, 38, 38, 0.2)',
-    borderWidth: 1,
-    borderColor: '#EF4444',
-    borderRadius: 12,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-  },
-  deletePillText: {
-    color: '#FCA5A5',
-    fontSize: 12,
-    fontWeight: '600',
+  applyCropText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
   },
   disabled: {
-    opacity: 0.4,
+    opacity: 0.35,
   },
   canvasWrapper: {
     flex: 1,
@@ -1772,6 +2922,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     gap: 12,
+    backgroundColor: 'rgba(0,0,0,0.75)',
   },
   errorText: {
     color: '#E5E7EB',
@@ -1791,7 +2942,7 @@ const styles = StyleSheet.create({
   },
   colorTray: {
     position: 'absolute',
-    bottom: 14,
+    bottom: 18,
     alignSelf: 'center',
     flexDirection: 'row',
     backgroundColor: '#27272A',
@@ -1813,34 +2964,130 @@ const styles = StyleSheet.create({
     borderColor: '#FFFFFF',
     transform: [{ scale: 1.15 }],
   },
-  bottomSafe: {
-    backgroundColor: '#16171A',
-    borderTopWidth: 1,
-    borderTopColor: '#27272A',
+  bottomDockWrapper: {
+    backgroundColor: 'transparent',
   },
-  toolbar: {
+  carouselContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-around',
+    backgroundColor: 'rgba(17, 24, 39, 0.92)',
     paddingVertical: 10,
-    paddingHorizontal: 4,
-    backgroundColor: '#16171A',
+    paddingHorizontal: 6,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.08)',
   },
-  toolBtn: {
-    flex: 1,
+  carouselTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    gap: 14,
+  },
+  pagerBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  pagerArrow: {
+    color: '#F9FAFB',
+    fontSize: 26,
+    fontWeight: '700',
+    lineHeight: 28,
+  },
+  toolItem: {
+    width: 64,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 4,
+    gap: 4,
   },
-  toolLabel: {
-    color: '#D1D5DB',
-    fontSize: 11,
-    fontWeight: '500',
+  circleBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  toolLabelActive: {
-    color: '#3B82F6',
+  circleBtnActive: {
+    backgroundColor: '#FACC15',
+    borderWidth: 2,
+    borderColor: '#1D6FF2',
+  },
+  glyphDark: {
+    color: '#111827',
+    fontSize: 16,
     fontWeight: '700',
+  },
+  miniRectGlyph: {
+    width: 16,
+    height: 12,
+    borderWidth: 2,
+    borderRadius: 2,
+  },
+  miniCircleGlyph: {
+    width: 15,
+    height: 15,
+    borderWidth: 2,
+    borderRadius: 7.5,
+  },
+  toolCaption: {
+    color: '#F3F4F6',
+    fontSize: 10.5,
+    fontWeight: '600',
+  },
+  toolCaptionActive: {
+    color: '#FACC15',
+    fontWeight: '700',
+  },
+  plusFabWrapper: {
+    position: 'absolute',
+    bottom: 24,
+    alignSelf: 'center',
+    zIndex: 20,
+  },
+  plusFab: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    backgroundColor: '#FACC15',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 3,
+    borderColor: '#93C5FD',
+    elevation: 5,
+  },
+  plusFabExpanded: {
+    backgroundColor: '#FDE047',
+  },
+  plusFabText: {
+    color: '#111827',
+    fontSize: 28,
+    fontWeight: '600',
+    lineHeight: 30,
+  },
+  actionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#F9FAFB',
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    borderTopWidth: 1,
+    borderTopColor: '#E5E7EB',
+  },
+  actionSide: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 22,
+  },
+  centerSpacer: {
+    width: 56,
+  },
+  actionIconBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   modalBackdrop: {
     flex: 1,

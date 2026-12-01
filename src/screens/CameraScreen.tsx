@@ -27,10 +27,9 @@ export default function CameraScreen() {
   const address = route.params?.address;
 
   const isWeb = Platform.OS === 'web';
-  const [hasCameraPermission, setHasCameraPermission] = useState<boolean | null>(
-    isWeb ? null : null
-  );
+  const [hasCameraPermission, setHasCameraPermission] = useState<boolean | null>(null);
   const [webCameraOpen, setWebCameraOpen] = useState(false);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -52,7 +51,6 @@ export default function CameraScreen() {
 
   useEffect(() => {
     if (isWeb) {
-      // Check browser mediaDevices availability
       const supported =
         typeof navigator !== 'undefined' &&
         !!navigator.mediaDevices?.getUserMedia;
@@ -70,7 +68,6 @@ export default function CameraScreen() {
     })();
   }, [isWeb]);
 
-  // Attach MediaStream once the <video> element mounts
   useEffect(() => {
     if (isWeb && webCameraOpen && videoRef.current && streamRef.current) {
       videoRef.current.srcObject = streamRef.current;
@@ -94,6 +91,27 @@ export default function CameraScreen() {
     });
   };
 
+  const startWebStream = async (mode: 'environment' | 'user') => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: mode } },
+      audio: false,
+    });
+    streamRef.current = stream;
+    setFacingMode(mode);
+    setHasCameraPermission(true);
+    setWebCameraOpen(true);
+
+    if (videoRef.current) {
+      videoRef.current.srcObject = stream;
+      videoRef.current.play().catch(() => {});
+    }
+  };
+
   const openWebCamera = async () => {
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -104,16 +122,20 @@ export default function CameraScreen() {
         return;
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setHasCameraPermission(true);
-      setWebCameraOpen(true);
+      await startWebStream(facingMode);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showAlert('Camera access failed', msg);
+    }
+  };
+
+  const handleFlipWebCamera = async () => {
+    const nextMode = facingMode === 'environment' ? 'user' : 'environment';
+    try {
+      await startWebStream(nextMode);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showAlert('Switch camera failed', msg);
     }
   };
 
@@ -127,6 +149,10 @@ export default function CameraScreen() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    if (facingMode === 'user') {
+      ctx.translate(canvas.width, 0);
+      ctx.scale(-1, 1);
+    }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
     returnPhotoToSubmission([dataUrl]);
@@ -187,30 +213,79 @@ export default function CameraScreen() {
     return <View style={styles.container} />;
   }
 
-  // Live Web Camera View
+  // Full-Viewport Phone-Style Web Camera View
   if (isWeb && webCameraOpen) {
     return (
-      <View style={styles.webCameraContainer}>
+      <View
+        style={[
+          styles.webCameraFullscreen,
+          {
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            width: '100vw',
+            height: '100vh',
+            zIndex: 9999,
+          } as any,
+        ]}
+      >
+
         <video
           ref={videoRef}
           autoPlay
           playsInline
           muted
           style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
             width: '100%',
-            maxHeight: '75vh',
-            objectFit: 'contain',
-            backgroundColor: '#000',
+            height: '100%',
+            objectFit: 'cover',
+            backgroundColor: '#000000',
+            transform: facingMode === 'user' ? 'scaleX(-1)' : 'none',
           }}
         />
         <canvas ref={canvasRef} style={{ display: 'none' }} />
 
-        <View style={styles.webControls}>
-          <TouchableOpacity style={styles.primaryBtn} onPress={captureWebFrame}>
-            <Text style={styles.primaryBtnText}>Capture Photo</Text>
+        {/* Top Bar */}
+        <View style={styles.cameraTopBar}>
+          <TouchableOpacity
+            style={styles.topActionBtn}
+            onPress={() => {
+              stopWebStream();
+              navigation.goBack();
+            }}
+          >
+            <Text style={styles.topActionText}>✕ Close</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.cancelLink} onPress={stopWebStream}>
-            <Text style={styles.cancelLinkText}>Cancel Camera</Text>
+
+          <TouchableOpacity style={styles.topActionBtn} onPress={handleFlipWebCamera}>
+            <Text style={styles.topActionText}>⟳ Flip</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Bottom Camera Controls (Gallery | Shutter | Flip) */}
+        <View style={styles.cameraBottomBar}>
+          <TouchableOpacity style={styles.sideCircleBtn} onPress={pickFallbackPhoto}>
+            <Text style={styles.sideCircleLabel}>Gallery</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.8}
+            style={styles.shutterOuter}
+            onPress={captureWebFrame}
+            accessibilityLabel="Capture Photo"
+          >
+            <View style={styles.shutterInner} />
+          </TouchableOpacity>
+
+          <TouchableOpacity style={styles.sideCircleBtn} onPress={handleFlipWebCamera}>
+            <Text style={styles.sideCircleLabel}>
+              {facingMode === 'environment' ? 'Front' : 'Back'}
+            </Text>
           </TouchableOpacity>
         </View>
       </View>
@@ -267,18 +342,70 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  webCameraContainer: {
+  webCameraFullscreen: {
     flex: 1,
     backgroundColor: '#000000',
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 16,
+    justifyContent: 'space-between',
   },
-  webControls: {
-    marginTop: 16,
-    width: '100%',
+  cameraTopBar: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
     alignItems: 'center',
-    gap: 10,
+    paddingHorizontal: 18,
+    paddingTop: 20,
+    paddingBottom: 12,
+    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+    zIndex: 2,
+  },
+  topActionBtn: {
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 20,
+  },
+  topActionText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  cameraBottomBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingHorizontal: 28,
+    paddingTop: 20,
+    paddingBottom: 36,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    zIndex: 2,
+  },
+  shutterOuter: {
+    width: 76,
+    height: 76,
+    borderRadius: 38,
+    borderWidth: 4,
+    borderColor: '#FFFFFF',
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  shutterInner: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    backgroundColor: '#FFFFFF',
+  },
+  sideCircleBtn: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: 'rgba(255, 255, 255, 0.18)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sideCircleLabel: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '600',
   },
   actionWrapper: {
     width: '100%',

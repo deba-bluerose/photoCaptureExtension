@@ -16,6 +16,7 @@ import { useNavigation, useRoute, RouteProp } from '@react-navigation/native';
 import { StackNavigationProp } from '@react-navigation/stack';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { AttachmentPhoto, AttachmentRecord, StagedPhoto, nextId } from '../types';
@@ -24,8 +25,83 @@ import { CameraOutlineIcon, GalleryOutlineIcon } from '../components/Icons';
 import { pegaAttachment } from '../services/PegaAttachmentService';
 import { attachmentStore } from '../services/AttachmentStore';
 import { showAlert } from '../utils/alerts';
+import { createSubmissionWithPhotos } from '../api/pegaApi';
 
-type SubmissionRoute = RouteProp<RootStackParamList, 'Submission'>;
+type SubmissionRoute = RouteProp<RootStackParamList, 'Submission'> & {
+  params?: {
+    draftKey?: string;
+    newCaseSessionId?: string;
+  };
+};
+
+type DraftState = {
+  title: string;
+  description: string;
+  stagedPhotos: StagedPhoto[];
+  savedAt?: string;
+};
+
+const DRAFTS_STORAGE_KEY = 'photo_capture_drafts_v1';
+
+// Module-level caches so they survive component remounts across Editor navigation
+const draftByCaseKey = new Map<string, DraftState>();
+let lastActiveDraft: DraftState | null = null;
+
+async function persistDraftToStorage(key: string, draft: DraftState): Promise<void> {
+  try {
+    const isEmpty =
+      !draft.title.trim() &&
+      !draft.description.trim() &&
+      draft.stagedPhotos.length === 0;
+
+    if (Platform.OS === 'web') {
+      if (typeof localStorage === 'undefined') return;
+      const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+      const mapObj: Record<string, DraftState> = raw ? JSON.parse(raw) : {};
+      if (isEmpty) {
+        delete mapObj[key];
+      } else {
+        mapObj[key] = draft;
+      }
+      try {
+        localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(mapObj));
+      } catch {
+        // Ignore localStorage quota overflow on large web data URLs; in-memory draft remains active
+      }
+      return;
+    }
+
+    const raw = await AsyncStorage.getItem(DRAFTS_STORAGE_KEY);
+    const mapObj: Record<string, DraftState> = raw ? JSON.parse(raw) : {};
+    if (isEmpty) {
+      delete mapObj[key];
+    } else {
+      mapObj[key] = draft;
+    }
+    await AsyncStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(mapObj));
+  } catch {
+    // Ignore storage persistence errors
+  }
+}
+
+async function loadDraftFromStorage(key: string): Promise<DraftState | null> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof localStorage === 'undefined') return null;
+      const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+      if (!raw) return null;
+      const mapObj: Record<string, DraftState> = JSON.parse(raw);
+      return mapObj[key] ?? null;
+    }
+
+    const raw = await AsyncStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return null;
+    const mapObj: Record<string, DraftState> = JSON.parse(raw);
+    return mapObj[key] ?? null;
+  } catch {
+    return null;
+  }
+}
 
 const showMessage = showAlert;
 
@@ -39,17 +115,176 @@ export default function SubmissionScreen() {
 
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const route = useRoute<SubmissionRoute>();
-  console.log('SubmissionScreen route.params:', route.params);
-  const caseId = route.params?.caseId ?? '';
-  const address = route.params?.address ?? '';
+  const rawCaseId = route.params?.caseId ?? '';
+  const caseId = rawCaseId === '1042' ? '' : rawCaseId;
+  const explicitDraftKey = route.params?.draftKey;
+  const newCaseSessionId = route.params?.newCaseSessionId;
+  const draftKey = explicitDraftKey || newCaseSessionId || caseId || '__default__';
 
-  const [title, setTitle] = useState('');
+  const initialDraft = draftByCaseKey.get(draftKey) ?? lastActiveDraft ?? undefined;
+  
+
+  const [title, setTitle] = useState(initialDraft?.title ?? '');
   const [titleError, setTitleError] = useState(false);
-  const [stagedPhotos, setStagedPhotos] = useState<StagedPhoto[]>([]);
-  const [description, setDescription] = useState('');
+  const [stagedPhotos, setStagedPhotos] = useState<StagedPhoto[]>(
+    initialDraft?.stagedPhotos ?? []
+  );
+  const [description, setDescription] = useState(initialDraft?.description ?? '');
   const [attaching, setAttaching] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [deletingDraft, setDeletingDraft] = useState(false);
+  const [isSavedDraft, setIsSavedDraft] = useState(Boolean(initialDraft?.savedAt));
+  const [lastSavedLabel, setLastSavedLabel] = useState<string | null>(
+    initialDraft?.savedAt ? 'Draft saved' : null
+  );
 
-  const lastProcessedCaptureIdRef = React.useRef<string | undefined>(undefined);
+  const lastProcessedCaptureIdRef = useRef<string | undefined>(undefined);
+  const lastAppliedEditRef = useRef<string | null>(null);
+  const activeDraftKeyRef = useRef(draftKey);
+  const titleRef = useRef(initialDraft?.title ?? '');
+  const descriptionRef = useRef(initialDraft?.description ?? '');
+
+
+  const stagedPhotosRef = useRef<StagedPhoto[]>(initialDraft?.stagedPhotos ?? []);
+  stagedPhotosRef.current = stagedPhotos;
+
+  const syncDraftEverywhere = (
+    nextTitle: string,
+    nextDesc: string,
+    nextPhotos: StagedPhoto[]
+  ) => {
+    const existing = draftByCaseKey.get(draftKey) ?? lastActiveDraft;
+    const snapshot: DraftState = {
+      title: nextTitle,
+      description: nextDesc,
+      stagedPhotos: nextPhotos,
+      savedAt: existing?.savedAt,
+    };
+    draftByCaseKey.set(draftKey, snapshot);
+    lastActiveDraft = snapshot;
+  };
+
+  const updateTitle = (nextTitle: string) => {
+    titleRef.current = nextTitle;
+    setTitle(nextTitle);
+    if (titleError && nextTitle.trim()) {
+      setTitleError(false);
+    }
+    syncDraftEverywhere(nextTitle, descriptionRef.current, stagedPhotosRef.current);
+  };
+
+  const updateDescription = (nextDesc: string) => {
+    descriptionRef.current = nextDesc;
+    setDescription(nextDesc);
+    syncDraftEverywhere(titleRef.current, nextDesc, stagedPhotosRef.current);
+  };
+
+  // Sync state when switching between a brand-new case session and a saved draft
+  useEffect(() => {
+    if (activeDraftKeyRef.current === draftKey) return;
+    activeDraftKeyRef.current = draftKey;
+
+    const existing = draftByCaseKey.get(draftKey);
+    if (existing) {
+      setTitle(existing.title ?? '');
+      setDescription(existing.description ?? '');
+      setStagedPhotos(existing.stagedPhotos ?? []);
+      setTitleError(false);
+      setIsSavedDraft(Boolean(existing.savedAt));
+      setLastSavedLabel(existing.savedAt ? 'Draft saved' : null);
+      return;
+    }
+
+    setTitle('');
+    setDescription('');
+    setStagedPhotos([]);
+    setTitleError(false);
+    setIsSavedDraft(false);
+    setLastSavedLabel(null);
+  }, [draftKey]);
+
+  // Hydrate persisted draft if in-memory draft wasn't already populated
+  useEffect(() => {
+    let active = true;
+    if (draftByCaseKey.has(draftKey)) return;
+
+    (async () => {
+      const saved = await loadDraftFromStorage(draftKey);
+      if (!active || !saved) return;
+      draftByCaseKey.set(draftKey, saved);
+      setTitle((prev) => {
+        const next = prev || saved.title || '';
+        titleRef.current = next;
+        return next;
+      });
+      setDescription((prev) => {
+        const next = prev || saved.description || '';
+        descriptionRef.current = next;
+        return next;
+      });
+      setStagedPhotos((prev) => (prev.length > 0 ? prev : saved.stagedPhotos ?? []));
+      if (saved.savedAt) {
+        setIsSavedDraft(true);
+        setLastSavedLabel('Draft saved');
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [draftKey]);
+
+  // Keep refs updated on every render
+  titleRef.current = title;
+  descriptionRef.current = description;
+  stagedPhotosRef.current = stagedPhotos;
+
+  // Restore any non-empty draft whenever SubmissionScreen becomes focused again
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('focus', () => {
+      const snap = draftByCaseKey.get(draftKey) ?? lastActiveDraft;
+      if (!snap) return;
+
+      if (snap.title && !titleRef.current) {
+        titleRef.current = snap.title;
+        setTitle(snap.title);
+      }
+      if (snap.description && !descriptionRef.current) {
+        descriptionRef.current = snap.description;
+        setDescription(snap.description);
+      }
+      if (snap.stagedPhotos?.length && stagedPhotosRef.current.length === 0) {
+        stagedPhotosRef.current = snap.stagedPhotos;
+        setStagedPhotos(snap.stagedPhotos);
+      }
+    });
+
+    return unsubscribe;
+  }, [navigation, draftKey]);
+
+ // Only push to draftByCaseKey / lastActiveDraft when we actually have data (never clobber non-empty cache with empty initial values)
+  useEffect(() => {
+    const existing = draftByCaseKey.get(draftKey) ?? lastActiveDraft;
+    const hasCurrentData =
+      Boolean(title.trim()) || Boolean(description.trim()) || stagedPhotos.length > 0;
+    const hasExistingData =
+      Boolean(existing?.title?.trim()) ||
+      Boolean(existing?.description?.trim()) ||
+      (existing?.stagedPhotos?.length ?? 0) > 0;
+
+    if (!hasCurrentData && hasExistingData) {
+      return;
+    }
+
+    const nextSnapshot: DraftState = {
+      title,
+      description,
+      stagedPhotos,
+      savedAt: existing?.savedAt,
+    };
+    draftByCaseKey.set(draftKey, nextSnapshot);
+    lastActiveDraft = nextSnapshot;
+  }, [draftKey, title, description, stagedPhotos]);
 
   // Handle photo returned from CameraScreen
   useEffect(() => {
@@ -82,24 +317,72 @@ export default function SubmissionScreen() {
     const editedAnnotations = route.params?.editedAnnotations;
     if (!editedPhotoId || !editedUri) return;
 
-    setStagedPhotos((prev) =>
-      prev.map((item) =>
-        item.id === editedPhotoId
-          ? {
-              ...item,
+    const editKey = `${editedPhotoId}:${editedUri.length}:${editedUri.slice(-24)}`;
+    if (lastAppliedEditRef.current === editKey) return;
+    lastAppliedEditRef.current = editKey;
+
+    const cachedDraft = draftByCaseKey.get(draftKey) ?? lastActiveDraft;
+    const restoredTitle =
+      cachedDraft?.title || lastActiveDraft?.title || titleRef.current || title;
+    const restoredDesc =
+      cachedDraft?.description ||
+      lastActiveDraft?.description ||
+      descriptionRef.current ||
+      description;
+
+    titleRef.current = restoredTitle;
+    descriptionRef.current = restoredDesc;
+    if (restoredTitle !== title) setTitle(restoredTitle);
+    if (restoredDesc !== description) setDescription(restoredDesc);
+
+    setStagedPhotos((prev) => {
+      const candidates = [
+        prev,
+        cachedDraft?.stagedPhotos ?? [],
+        lastActiveDraft?.stagedPhotos ?? [],
+        stagedPhotosRef.current,
+      ];
+      const baseList = candidates.reduce(
+        (best, curr) => (curr.length > best.length ? curr : best),
+        [] as StagedPhoto[]
+      );
+
+      const foundIndex = baseList.findIndex((item) => item.id === editedPhotoId);
+      const nextPhotos = foundIndex >= 0 ? [
+            ...baseList.slice(0, foundIndex),
+            {
+              ...baseList[foundIndex],
               editedUri,
               edited: true,
-              annotations: editedAnnotations ?? item.annotations,
-            }
-          : item
-      )
-    );
+              annotations: editedAnnotations ?? baseList[foundIndex].annotations,
+            },
+            ...baseList.slice(foundIndex + 1),
+          ]
+        : [
+            ...baseList,
+            {
+              id: editedPhotoId,
+              originalUri: editedUri,
+              editedUri,
+              edited: true,
+              annotations: editedAnnotations,
+            },
+          ];
+
+      stagedPhotosRef.current = nextPhotos;
+      syncDraftEverywhere(restoredTitle, restoredDesc, nextPhotos);
+      return nextPhotos;
+    });
+
     navigation.setParams({
       editedPhotoId: undefined,
       editedUri: undefined,
       editedAnnotations: undefined,
     });
   }, [
+    draftKey,
+    title,
+    description,
     route.params?.editedPhotoId,
     route.params?.editedUri,
     route.params?.editedAnnotations,
@@ -241,18 +524,93 @@ export default function SubmissionScreen() {
   };
 
   const handleOpenEditor = (photo: StagedPhoto) => {
-    navigation.navigate('Editor', {
-      imageUri: photo.originalUri,
-      photoId: photo.id,
-      caseId,
-      address,
-      initialAnnotations: photo.annotations,
-    });
-  };
+  // Snapshot current state synchronously right before leaving for Editor
+  const existing = draftByCaseKey.get(draftKey);
+  draftByCaseKey.set(draftKey, {
+    title: titleRef.current,
+    description: descriptionRef.current,
+    stagedPhotos,
+    savedAt: existing?.savedAt,
+  });
+
+  navigation.navigate('Editor', {
+    imageUri: photo.originalUri || photo.editedUri || '',
+    photoId: photo.id,
+    caseId,
+    draftKey,
+    initialAnnotations: photo.annotations ?? [],
+  });
+};
 
   const handleRemoveStaged = (id: string) => {
     setStagedPhotos((prev) => prev.filter((p) => p.id !== id));
   };
+
+  const handleSaveDraft = async () => {
+    const hasAnyContent =
+      Boolean(title.trim()) ||
+      Boolean(description.trim()) ||
+      stagedPhotos.length > 0;
+
+    if (!hasAnyContent) {
+      showMessage(
+        'Nothing to save',
+        'Add a title, description, or photo before saving a draft.'
+      );
+      return;
+    }
+
+    setSavingDraft(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const draftPayload: DraftState = {
+        title,
+        description,
+        stagedPhotos,
+        savedAt: nowIso,
+      };
+      draftByCaseKey.set(draftKey, draftPayload);
+      await persistDraftToStorage(draftKey, draftPayload);
+      setTitleError(false);
+      setIsSavedDraft(true);
+      setLastSavedLabel('Draft saved');
+      showMessage(
+        'Draft Saved',
+        'Your draft has been saved. You can return anytime to finish and submit.'
+      );
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleDeleteDraft = async () => {
+    setDeletingDraft(true);
+    try {
+      draftByCaseKey.delete(draftKey);
+      await persistDraftToStorage(draftKey, {
+        title: '',
+        description: '',
+        stagedPhotos: [],
+      });
+      setTitle('');
+      setDescription('');
+      setStagedPhotos([]);
+      setTitleError(false);
+      setIsSavedDraft(false);
+      setLastSavedLabel(null);
+      navigation.navigate('Home');
+    } finally {
+      setDeletingDraft(false);
+    }
+  };
+
+  function createRandomSubmissionId(): string {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return `sub_${globalThis.crypto.randomUUID()}`;
+    }
+    const randomPart = Math.random().toString(36).slice(2, 10);
+    return `sub_${Date.now()}_${randomPart}`;
+  }
 
   const handleAttachToCase = async () => {
     const trimmedTitle = title.trim();
@@ -269,18 +627,18 @@ export default function SubmissionScreen() {
 
     setAttaching(true);
     try {
-      const existingRecords = await attachmentStore.load();
-      const existingRecordIndex = caseId
-        ? existingRecords.findIndex((r) => r.caseId === caseId)
-        : -1;
+      const trimmedDesc = description.trim();
+      const safePrefix =
+        (caseId || trimmedTitle).replace(/[^a-zA-Z0-9]/g, '_') || 'submission';
 
-      const attachedPhotos: AttachmentPhoto[] = [];
-      let totalSize = 0;
-      const safePrefix = (caseId || trimmedTitle).replace(/[^a-zA-Z0-9]/g, '_') || 'submission';
+      // Collect file sizes (on native) and prepare photo payloads for Pega upload
+      const preparedFiles: { uri: string; name: string; type: string; size: number; edited: boolean }[] = [];
 
-      for (const photo of stagedPhotos) {
+      for (let i = 0; i < stagedPhotos.length; i++) {
+        const photo = stagedPhotos[i];
         const finalUri = photo.editedUri ?? photo.originalUri;
         let size = 0;
+
         if (Platform.OS !== 'web') {
           try {
             const info = await FileSystem.getInfoAsync(finalUri);
@@ -292,83 +650,72 @@ export default function SubmissionScreen() {
           }
         }
 
-        const fileName = `inspection_${safePrefix}_${Date.now()}_${attachedPhotos.length + 1}.png`;
-        const result = await pegaAttachment.attachFile({
+        preparedFiles.push({
           uri: finalUri,
-          name: fileName,
-          contentType: 'image/png',
-          caseId,
-        });
-
-        if (!result.success) {
-          setAttaching(false);
-          showMessage('Attach failed', result.error ?? 'Unknown error');
-          return;
-        }
-
-        totalSize += size;
-        attachedPhotos.push({
-          id: result.attachmentId ?? nextId('img'),
-          uri: finalUri,
-          thumbnailUri: finalUri,
-          name: fileName,
-          edited: photo.edited,
+          name: `inspection_${safePrefix}_${Date.now()}_${i + 1}.png`,
+          type: 'image/png',
           size,
+          edited: photo.edited,
         });
       }
 
-      const trimmedDesc = description.trim();
-      const cover = attachedPhotos[0];
+      // 1. Upload photos, create "Photo app 2" case, link attachments, and submit Title & Description
+      const created = await createSubmissionWithPhotos({
+        caseTypeID: 'MyOrg-TravelBo-Work-PhotoApp2',
+        content: {
+          Title: trimmedTitle,
+          Description: trimmedDesc,
+        },
+        files: preparedFiles.map(({ uri, name, type }) => ({ uri, name, type })),
+      });
 
-      let record: AttachmentRecord;
-      if (existingRecordIndex >= 0) {
-        const existingRecord = existingRecords[existingRecordIndex];
-        record = {
-          id: existingRecord.id,
-          uri: cover.uri,
-          thumbnailUri: cover.thumbnailUri,
-          photos: [...(existingRecord.photos ?? []), ...attachedPhotos],
-          name: cover.name,
-          title: trimmedTitle,
-          photoType: 'Exterior',
-          description: trimmedDesc,
-          edited: attachedPhotos.some((p) => p.edited) || existingRecord.edited,
-          size: totalSize + (existingRecord.size ?? 0),
-          contentType: 'image/png',
-          createdAt: new Date().toISOString(),
-          caseId,
-        };
-        const updatedRecords = [
-          record,
-          ...existingRecords.filter((_, i) => i !== existingRecordIndex),
-        ];
-        await attachmentStore.save(updatedRecords);
-      } else {
-        record = {
-          id: nextId('sub'),
-          uri: cover.uri,
-          thumbnailUri: cover.thumbnailUri,
-          photos: attachedPhotos,
-          name: cover.name,
-          title: trimmedTitle,
-          photoType: 'Exterior',
-          description: trimmedDesc,
-          edited: attachedPhotos.some((p) => p.edited),
-          size: totalSize,
-          contentType: 'image/png',
-          createdAt: new Date().toISOString(),
-          caseId,
-        };
-        await attachmentStore.add(record);
-      }
+      const resolvedCaseId = created.caseId || caseId;
+      const totalSize = preparedFiles.reduce((sum, f) => sum + f.size, 0);
+      const attachedPhotos: AttachmentPhoto[] = preparedFiles.map((file, idx) => ({
+        id: created.uploadedFiles[idx]?.id ?? nextId('img'),
+        uri: file.uri,
+        thumbnailUri: file.uri,
+        name: file.name,
+        edited: file.edited,
+        size: file.size,
+      }));
+
+      // 2. Save local record using the real Pega caseId
+      const cover = attachedPhotos[0];
+      const record: AttachmentRecord = {
+        id: resolvedCaseId,
+        uri: cover.uri,
+        thumbnailUri: cover.thumbnailUri,
+        photos: attachedPhotos,
+        name: cover.name,
+        title: trimmedTitle,
+        description: trimmedDesc,
+        edited: attachedPhotos.some((p) => p.edited),
+        size: totalSize,
+        contentType: 'image/png',
+        createdAt: new Date().toISOString(),
+        caseId: resolvedCaseId,
+      };
+
+      await attachmentStore.add(record);
+
+      // 3. Clear draft & reset form state
+      draftByCaseKey.delete(draftKey);
+      await persistDraftToStorage(draftKey, {
+        title: '',
+        description: '',
+        stagedPhotos: [],
+      });
 
       setTitle('');
       setTitleError(false);
       setStagedPhotos([]);
       setDescription('');
+      setIsSavedDraft(false);
+      setLastSavedLabel(null);
       setAttaching(false);
 
-      navigation.navigate('History', { caseId });
+      navigation.navigate('History', { caseId: resolvedCaseId });
     } catch (error) {
       setAttaching(false);
       showMessage('Attach failed', error instanceof Error ? error.message : String(error));
@@ -377,13 +724,14 @@ export default function SubmissionScreen() {
 
   const slotCount = Math.max(3, stagedPhotos.length);
   const slots = Array.from({ length: slotCount }, (_, idx) => stagedPhotos[idx] ?? null);
-  const headerTitle = caseId ? `Submit Case - ${caseId}` : 'Submit Case';
+  const headerTitle = 'Submit Case';
+  const isBusy = attaching || savingDraft || deletingDraft;
 
   return (
     <View style={styles.root}>
       <ScreenHeader
         title={headerTitle}
-        onBack={() => navigation.goBack()}
+        onBack={() => navigation.navigate('Home')}
       />
 
       <ScrollView
@@ -393,6 +741,12 @@ export default function SubmissionScreen() {
         keyboardShouldPersistTaps="handled"
         nestedScrollEnabled
       >
+        {lastSavedLabel ? (
+          <View style={styles.draftBanner}>
+            <Text style={styles.draftBannerText}>{lastSavedLabel}</Text>
+          </View>
+        ) : null}
+
         <Text style={styles.stepTitle}>
           Submission Title <Text style={styles.requiredStar}>*</Text>
         </Text>
@@ -401,12 +755,7 @@ export default function SubmissionScreen() {
           placeholder="Enter a title for this submission (required)..."
           placeholderTextColor="#9CA3AF"
           value={title}
-          onChangeText={(text) => {
-            setTitle(text);
-            if (titleError && text.trim()) {
-              setTitleError(false);
-            }
-          }}
+          onChangeText={updateTitle}
         />
         {titleError && (
           <Text style={styles.errorText}>Submission title is required.</Text>
@@ -439,7 +788,7 @@ export default function SubmissionScreen() {
           placeholder="Describe what you're attaching..."
           placeholderTextColor="#9CA3AF"
           value={description}
-          onChangeText={setDescription}
+          onChangeText={updateDescription}
           multiline
           numberOfLines={4}
           textAlignVertical="top"
@@ -463,9 +812,26 @@ export default function SubmissionScreen() {
                 onPress={() => handleOpenEditor(photo)}
               >
                 <Image
-                  source={{ uri: photo.editedUri ?? photo.originalUri }}
+                  key={photo.id}
+                  source={{ uri: photo.editedUri || photo.originalUri }}
                   style={styles.thumbImage}
+                  onError={(e) => {
+                    console.warn(
+                      'Thumb onError:',
+                      photo.id,
+                      e.nativeEvent?.error,
+                      (photo.editedUri || '').slice(0, 40)
+                    );
+                    if (photo.editedUri) {
+                      setStagedPhotos((prev) =>
+                        prev.map((p) =>
+                          p.id === photo.id ? { ...p, editedUri: undefined, edited: false } : p
+                        )
+                      );
+                    }
+                  }}
                 />
+
                 {photo.edited && (
                   <View style={styles.editedBadge}>
                     <Text style={styles.editedBadgeText}>Edited</Text>
@@ -486,16 +852,48 @@ export default function SubmissionScreen() {
 
       <SafeAreaView edges={['bottom']} style={styles.footerSafeArea}>
         <View style={styles.footer}>
+          {isSavedDraft && (
+            <TouchableOpacity
+              activeOpacity={0.85}
+              style={[styles.deleteDraftButton, isBusy && styles.attachButtonDisabled]}
+              onPress={handleDeleteDraft}
+              disabled={isBusy}
+            >
+              {deletingDraft ? (
+                <ActivityIndicator color="#DC2626" />
+              ) : (
+                <Text style={styles.deleteDraftButtonText}>Delete</Text>
+              )}
+            </TouchableOpacity>
+          )}
+
+          <TouchableOpacity
+            activeOpacity={0.85}
+            style={[styles.draftButton, isBusy && styles.attachButtonDisabled]}
+            onPress={handleSaveDraft}
+            disabled={isBusy}
+          >
+            {savingDraft ? (
+              <ActivityIndicator color="#1F2937" />
+            ) : (
+              <Text style={styles.draftButtonText}>Save as Draft</Text>
+            )}
+          </TouchableOpacity>
+
           <TouchableOpacity
             activeOpacity={0.9}
-            style={[styles.attachButton, attaching && styles.attachButtonDisabled]}
+            style={[
+              styles.attachButton,
+              styles.attachButtonFlex,
+              isBusy && styles.attachButtonDisabled,
+            ]}
             onPress={handleAttachToCase}
-            disabled={attaching}
+            disabled={isBusy}
           >
             {attaching ? (
               <ActivityIndicator color="#FFFFFF" />
             ) : (
-              <Text style={styles.attachButtonText}>Attach to Case</Text>
+              <Text style={styles.attachButtonText}>Submit Case</Text>
             )}
           </TouchableOpacity>
         </View>
@@ -557,6 +955,21 @@ const styles = StyleSheet.create({
     padding: 18,
     paddingBottom: 40,
     flexGrow: 1,
+  },
+  draftBanner: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#EFF6FF',
+    borderColor: '#BFDBFE',
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    marginBottom: 12,
+  },
+  draftBannerText: {
+    color: '#1D4ED8',
+    fontSize: 12,
+    fontWeight: '600',
   },
   stepTitle: {
     fontSize: 15,
@@ -696,8 +1109,40 @@ const styles = StyleSheet.create({
     borderTopColor: '#F3F4F6',
   },
   footer: {
+    flexDirection: 'row',
+    gap: 8,
     paddingHorizontal: 18,
     paddingVertical: 12,
+  },
+  deleteDraftButton: {
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 10,
+    paddingVertical: 15,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deleteDraftButtonText: {
+    color: '#DC2626',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  draftButton: {
+    backgroundColor: '#F3F4F6',
+    borderWidth: 1,
+    borderColor: '#D1D5DB',
+    borderRadius: 10,
+    paddingVertical: 15,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  draftButtonText: {
+    color: '#1F2937',
+    fontSize: 14,
+    fontWeight: '700',
   },
   attachButton: {
     backgroundColor: '#0E9476',
@@ -705,6 +1150,9 @@ const styles = StyleSheet.create({
     paddingVertical: 15,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  attachButtonFlex: {
+    flex: 1,
   },
   attachButtonDisabled: {
     opacity: 0.7,

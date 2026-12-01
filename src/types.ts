@@ -93,7 +93,6 @@ export interface AttachmentRecord {
   photos?: AttachmentPhoto[];
   name: string;
   title?: string;
-  photoType?: string;
   description?: string;
   edited?: boolean;
   size: number;

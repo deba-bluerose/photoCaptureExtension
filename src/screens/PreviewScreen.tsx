@@ -70,7 +70,6 @@ export default function PreviewScreen() {
         thumbnailUri: editedUri,
         name,
         title: 'Exterior Photo 1',
-        photoType: 'Exterior',
         description: description.trim() || 'Passenger side damage',
         edited: true,
         size,

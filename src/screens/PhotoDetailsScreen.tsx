@@ -1,7 +1,11 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
+  LayoutChangeEvent,
   Modal,
+  NativeScrollEvent,
+  NativeSyntheticEvent,
+  Platform,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -12,11 +16,11 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation, useRoute, RouteProp } from '@react-navigation/native';
 import { StackNavigationProp } from '@react-navigation/stack';
-
+import { getIndividualSubmission } from '../api/pegaApi';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { ScreenHeader } from '../components/ScreenHeader';
 import { attachmentStore } from '../services/AttachmentStore';
-import { formatDateOnly } from '../utils/formatters';
+import { formatHistoryDateTime } from '../utils/formatters';
 
 type PhotoDetailsRoute = RouteProp<RootStackParamList, 'PhotoDetails'>;
 
@@ -24,26 +28,173 @@ export default function PhotoDetailsScreen() {
   const navigation = useNavigation<StackNavigationProp<RootStackParamList>>();
   const route = useRoute<PhotoDetailsRoute>();
   const { record } = route.params;
+  const [liveRecord, setLiveRecord] = useState(record);
 
-  const photos = record.photos?.length
-    ? record.photos
-    : [
-        {
-          id: record.id,
-          uri: record.uri,
-          thumbnailUri: record.thumbnailUri,
-          name: record.name,
-          edited: Boolean(record.edited),
-          size: record.size,
-        },
-      ];
+  const photos = useMemo(
+    () =>
+      record.photos?.length
+        ? record.photos
+        : [
+            {
+              id: record.id,
+              uri: record.uri,
+              thumbnailUri: record.thumbnailUri,
+              name: record.name,
+              edited: Boolean(record.edited),
+              size: record.size,
+            },
+          ],
+    [record]
+  );
+
+  const pagerRef = useRef<ScrollView | null>(null);
+  const stripRef = useRef<ScrollView | null>(null);
+  const isProgrammaticScrollRef = useRef(false);
 
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [pagerWidth, setPagerWidth] = useState(0);
+  const [failedPhotoIds, setFailedPhotoIds] = useState<Record<string, boolean>>({});
   const [confirmVisible, setConfirmVisible] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  const activePhoto = photos[selectedIndex] ?? photos[0];
-  const caseLabel = record.caseId || '';
+  const headerTitle =
+    record.title?.trim() || record.name?.trim() || 'Photo Details';
+
+  useEffect(() => {
+    setSelectedIndex(0);
+    setFailedPhotoIds({});
+    pagerRef.current?.scrollTo({ x: 0, animated: false });
+  }, [record.id]);
+
+  useEffect(() => {
+    setLiveRecord(record);
+  }, [record]);
+
+  useEffect(() => {
+    const targetId = record.caseId || record.id;
+    const looksLikePegaCase =
+      Boolean(targetId) &&
+      (targetId.includes('MYORG-') || targetId.includes(' ') || !targetId.startsWith('sub_'));
+
+    if (!looksLikePegaCase) return;
+
+    let active = true;
+    (async () => {
+      try {
+        const { caseDetails, attachments: pegaAtts } = await getIndividualSubmission(targetId);
+        if (!active) return;
+
+        const caseInfo =
+          caseDetails?.data?.caseInfo ?? caseDetails?.caseInfo ?? caseDetails ?? {};
+        const content = caseInfo?.content ?? {};
+
+        const mergedPhotos =
+          Array.isArray(pegaAtts) && pegaAtts.length > 0
+            ? pegaAtts.map((att, idx) => {
+                const existingPhoto = record.photos?.[idx];
+                return {
+                  id: String(att?.ID ?? att?.id ?? existingPhoto?.id ?? `${targetId}_${idx}`),
+                  uri: att?.uri || existingPhoto?.uri || record.uri || '',
+                  thumbnailUri:
+                    att?.thumbnailUri ||
+                    att?.uri ||
+                    existingPhoto?.thumbnailUri ||
+                    existingPhoto?.uri ||
+                    record.thumbnailUri ||
+                    '',
+                  name: att?.name ?? att?.fileName ?? existingPhoto?.name ?? `photo_${idx + 1}.jpg`,
+                  edited: existingPhoto?.edited ?? false,
+                  size: Number(att?.size ?? existingPhoto?.size ?? 0),
+                };
+              })
+            : record.photos;
+
+        setLiveRecord((prev) => ({
+          ...prev,
+          caseId: targetId,
+          title: content?.Title || content?.pyLabel || prev.title,
+          description:
+            content?.Description !== undefined
+              ? content.Description
+              : content?.pyDescription ?? prev.description,
+          createdAt: caseInfo?.createTime || content?.pxCreateDateTime || prev.createdAt,
+          photos: mergedPhotos,
+          uri: mergedPhotos?.[0]?.uri || prev.uri,
+          thumbnailUri: mergedPhotos?.[0]?.thumbnailUri || prev.thumbnailUri,
+        }));
+      } catch {
+        // Keep route record if offline or fetch fails
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [record]);
+
+  const scrollThumbStripToIndex = useCallback((index: number) => {
+    const thumbStride = 66; // 56px thumbnail + 10px gap
+    stripRef.current?.scrollTo({
+      x: Math.max(0, index * thumbStride - thumbStride),
+      animated: true,
+    });
+  }, []);
+
+  const syncIndexFromOffset = useCallback(
+    (offsetX: number, shouldScrollStrip = false) => {
+      if (pagerWidth <= 0 || photos.length <= 1) return;
+      const rawIdx = Math.round(offsetX / pagerWidth);
+      const clamped = Math.max(0, Math.min(photos.length - 1, rawIdx));
+      setSelectedIndex((prev) => (prev === clamped ? prev : clamped));
+      if (shouldScrollStrip) {
+        scrollThumbStripToIndex(clamped);
+      }
+    },
+    [pagerWidth, photos.length, scrollThumbStripToIndex]
+  );
+
+  const goToIndex = useCallback(
+    (nextIndex: number, animated = true) => {
+      const clamped = Math.max(0, Math.min(photos.length - 1, nextIndex));
+      setSelectedIndex(clamped);
+      scrollThumbStripToIndex(clamped);
+      if (pagerWidth > 0) {
+        isProgrammaticScrollRef.current = true;
+        pagerRef.current?.scrollTo({ x: clamped * pagerWidth, animated });
+        setTimeout(() => {
+          isProgrammaticScrollRef.current = false;
+        }, 250);
+      }
+    },
+    [photos.length, pagerWidth, scrollThumbStripToIndex]
+  );
+
+  const handlePagerLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const width = e.nativeEvent.layout.width;
+      if (width > 0 && width !== pagerWidth) {
+        setPagerWidth(width);
+        pagerRef.current?.scrollTo({ x: selectedIndex * width, animated: false });
+      }
+    },
+    [pagerWidth, selectedIndex]
+  );
+
+  const handlePagerScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (isProgrammaticScrollRef.current) return;
+      syncIndexFromOffset(e.nativeEvent.contentOffset.x, false);
+    },
+    [syncIndexFromOffset]
+  );
+
+  const handlePagerScrollSettled = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      isProgrammaticScrollRef.current = false;
+      syncIndexFromOffset(e.nativeEvent.contentOffset.x, true);
+    },
+    [syncIndexFromOffset]
+  );
 
   const handleConfirmDelete = async () => {
     setDeleting(true);
@@ -57,7 +208,7 @@ export default function PhotoDetailsScreen() {
     <View style={styles.root}>
       <StatusBar barStyle="dark-content" />
       <ScreenHeader
-        title={`Photo Details - ${caseLabel}`}
+        title={headerTitle}
         onBack={() => navigation.goBack()}
       />
 
@@ -66,14 +217,61 @@ export default function PhotoDetailsScreen() {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.photoContainer}>
-          <Image
-            source={{ uri: activePhoto.uri }}
-            style={styles.photo}
-            resizeMode="cover"
-          />
+        <View style={styles.photoContainer} onLayout={handlePagerLayout}>
+          {pagerWidth > 0 && (
+            <ScrollView
+              ref={pagerRef}
+              horizontal
+              pagingEnabled
+              showsHorizontalScrollIndicator={false}
+              decelerationRate="fast"
+              scrollEventThrottle={16}
+              onScroll={handlePagerScroll}
+              onScrollEndDrag={handlePagerScrollSettled}
+              onMomentumScrollEnd={handlePagerScrollSettled}
+              style={{ width: pagerWidth, height: 290 }}
+            >
+              {photos.map((photo, idx) => {
+                const resolvedUri =
+                  photo.uri ||
+                  photo.thumbnailUri ||
+                  (idx === 0 ? record.uri || record.thumbnailUri || '' : '');
+                const hasError = Boolean(failedPhotoIds[photo.id]);
+
+                return (
+                  <View
+                    key={photo.id}
+                    style={{ width: pagerWidth, height: 290 }}
+                  >
+                    {resolvedUri && !hasError ? (
+                      <Image
+                        source={{ uri: resolvedUri }}
+                        style={styles.photo}
+                        resizeMode="contain"
+                        onError={() =>
+                          setFailedPhotoIds((prev) => ({
+                            ...prev,
+                            [photo.id]: true,
+                          }))
+                        }
+                      />
+                    ) : (
+                      <View style={styles.placeholderBox}>
+                        <Text style={styles.placeholderText}>
+                          {resolvedUri
+                            ? 'Unable to load image'
+                            : 'Image preview unavailable'}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                );
+              })}
+            </ScrollView>
+          )}
+
           {photos.length > 1 && (
-            <View style={styles.photoCountPill}>
+            <View style={styles.photoCountPill} pointerEvents="none">
               <Text style={styles.photoCountText}>
                 {selectedIndex + 1} / {photos.length}
               </Text>
@@ -83,43 +281,57 @@ export default function PhotoDetailsScreen() {
 
         {photos.length > 1 && (
           <ScrollView
+            ref={stripRef}
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.stripContent}
             style={styles.strip}
           >
-            {photos.map((p, idx) => (
-              <TouchableOpacity
-                key={p.id}
-                onPress={() => setSelectedIndex(idx)}
-                style={[
-                  styles.stripThumbWrap,
-                  idx === selectedIndex && styles.stripThumbWrapActive,
-                ]}
-              >
-                <Image source={{ uri: p.thumbnailUri || p.uri }} style={styles.stripThumb} />
-              </TouchableOpacity>
-            ))}
+            {photos.map((p, idx) => {
+              const thumbUri = p.thumbnailUri || p.uri || '';
+              const isActive = idx === selectedIndex;
+              return (
+                <TouchableOpacity
+                  key={p.id}
+                  onPress={() => goToIndex(idx, true)}
+                  style={styles.stripItem}
+                  activeOpacity={0.85}
+                >
+                  <View
+                    style={[
+                      styles.stripThumbWrap,
+                      isActive && styles.stripThumbWrapActive,
+                    ]}
+                  >
+                    {thumbUri ? (
+                      <Image source={{ uri: thumbUri }} style={styles.stripThumb} />
+                    ) : (
+                      <View style={styles.stripFallback}>
+                        <Text style={styles.stripFallbackText}>{idx + 1}</Text>
+                      </View>
+                    )}
+                  </View>
+                  <View
+                    style={[
+                      styles.activeIndicator,
+                      isActive && styles.activeIndicatorVisible,
+                    ]}
+                  />
+                </TouchableOpacity>
+              );
+            })}
           </ScrollView>
         )}
 
         <View style={styles.detailsSection}>
           <Text style={styles.sectionHeading}>Details</Text>
 
-          <View style={styles.field}>
-            <Text style={styles.fieldLabel}>Photo Type</Text>
-            <Text style={styles.fieldValue}>
-              {record.photoType || 'Exterior'}
-              {photos.length > 1 ? ` (${photos.length} Photos)` : ''}
-            </Text>
-          </View>
-
-          <View style={styles.field}>
-            <Text style={styles.fieldLabel}>Date Taken</Text>
-            <Text style={styles.fieldValue}>
-              {formatDateOnly(record.createdAt)}
-            </Text>
-          </View>
+          {record.title ? (
+            <View style={styles.field}>
+              <Text style={styles.fieldLabel}>Title</Text>
+              <Text style={styles.fieldValue}>{record.title}</Text>
+            </View>
+          ) : null}
 
           <View style={styles.field}>
             <Text style={styles.fieldLabel}>Description</Text>
@@ -127,19 +339,18 @@ export default function PhotoDetailsScreen() {
               {record.description || 'No description provided'}
             </Text>
           </View>
+
+          <View style={styles.field}>
+            <Text style={styles.fieldLabel}>Date Taken</Text>
+            <Text style={styles.fieldValue}>
+              {formatHistoryDateTime(record.createdAt)}
+            </Text>
+          </View>
         </View>
       </ScrollView>
 
       <SafeAreaView edges={['bottom']} style={styles.footerSafeArea}>
         <View style={styles.footer}>
-          <TouchableOpacity
-            style={styles.editDisabledBtn}
-            disabled
-            activeOpacity={1}
-          >
-            <Text style={styles.editDisabledText}>Edit</Text>
-          </TouchableOpacity>
-
           <TouchableOpacity
             style={styles.deleteBtn}
             onPress={() => setConfirmVisible(true)}
@@ -190,6 +401,9 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: '#FFFFFF',
+    ...(Platform.OS === 'web'
+      ? ({ height: '100vh', maxHeight: '100vh', overflow: 'hidden' } as any)
+      : null),
   },
   scroll: {
     flex: 1,
@@ -200,12 +414,25 @@ const styles = StyleSheet.create({
   photoContainer: {
     width: '100%',
     height: 290,
-    backgroundColor: '#111827',
+    backgroundColor: '#1F2937',
     position: 'relative',
+    overflow: 'hidden',
   },
   photo: {
     width: '100%',
     height: '100%',
+  },
+  placeholderBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+  },
+  placeholderText: {
+    color: '#D1D5DB',
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'center',
   },
   photoCountPill: {
     position: 'absolute',
@@ -228,8 +455,14 @@ const styles = StyleSheet.create({
   },
   stripContent: {
     paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingTop: 10,
+    paddingBottom: 8,
     gap: 10,
+    alignItems: 'center',
+  },
+  stripItem: {
+    alignItems: 'center',
+    gap: 5,
   },
   stripThumbWrap: {
     width: 56,
@@ -238,14 +471,38 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     borderWidth: 2,
     borderColor: 'transparent',
+    backgroundColor: '#E5E7EB',
+    opacity: 0.72,
   },
   stripThumbWrapActive: {
     borderColor: '#1D6FF2',
+    opacity: 1,
+    transform: [{ scale: 1.04 }],
   },
   stripThumb: {
     width: '100%',
     height: '100%',
     resizeMode: 'cover',
+  },
+  activeIndicator: {
+    width: 18,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: 'transparent',
+  },
+  activeIndicatorVisible: {
+    backgroundColor: '#1D6FF2',
+  },
+  stripFallback: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#D1D5DB',
+  },
+  stripFallbackText: {
+    color: '#111827',
+    fontSize: 13,
+    fontWeight: '700',
   },
   detailsSection: {
     paddingHorizontal: 20,
@@ -279,18 +536,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingTop: 8,
     paddingBottom: 10,
-  },
-  editDisabledBtn: {
-    backgroundColor: '#E5E7EB',
-    borderRadius: 10,
-    paddingVertical: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  editDisabledText: {
-    color: '#9CA3AF',
-    fontSize: 15,
-    fontWeight: '600',
   },
   deleteBtn: {
     paddingVertical: 14,
