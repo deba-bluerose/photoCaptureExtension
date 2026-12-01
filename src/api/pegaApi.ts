@@ -40,23 +40,103 @@ function decodeJwtPayload(token: string | null): Record<string, any> | null {
   }
 }
 
+export interface SubmissionHistoryOptions {
+  pageSize?: number;
+  pageNumber?: number;
+  /** Current signed-in user ID / operator ID / email, e.g. "debabrata_hui@bluerose-tech.com" */
+  currentUser?: string;
+  /** Property name on D_HistoryList that stores the creator (default: "pxCreateOperator") */
+  creatorField?: string;
+}
+
+function getRowCreator(row: Record<string, any>, creatorField = 'pxCreateOperator'): string {
+  const candidates = [
+    row?.[creatorField],
+    row?.pxCreateOperator,
+    row?.pyCreateOperator,
+    row?.CreatedBy,
+    row?.OperatorId,
+    row?.operatorId,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim().toLowerCase();
+    }
+  }
+  return '';
+}
 /**
  * 1. GET - Submission History List (cases for current user)
  */
-export async function getSubmissionHistoryCases(): Promise<any[]> {
-  const res = await pegaFetch(`${DX_V2}/cases`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
+export async function getSubmissionHistoryCases(
+  pageSizeOrOptions: number | SubmissionHistoryOptions = 10,
+  pageNumberArg = 1
+): Promise<any[]> {
+  const options: SubmissionHistoryOptions =
+    typeof pageSizeOrOptions === 'object' && pageSizeOrOptions !== null
+      ? pageSizeOrOptions
+      : { pageSize: pageSizeOrOptions, pageNumber: pageNumberArg };
+
+  const pageSize = options.pageSize ?? 50;
+  const pageNumber = options.pageNumber ?? 1;
+  const currentUser = options.currentUser?.trim() ?? '';
+  const creatorField = options.creatorField ?? 'pxCreateOperator';
+
+  // If a user identity is required and missing, fail closed rather than exposing all users' records
+  if (options.currentUser !== undefined && !currentUser) {
+    return [];
+  }
+
+  const requestBody: Record<string, any> = {
+    paging: {
+      pageNumber,
+      pageSize,
+    },
+  };
+
+  // Ask Pega DX v2 data_views to filter by creator when currentUser is provided
+  if (currentUser) {
+    requestBody.query = {
+      filter: {
+        field: creatorField,
+        operator: 'EQ',
+        value: currentUser,
+      },
+    };
+  }
+
+  const res = await pegaFetch(`${DX_V2}/data_views/D_HistoryList`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(requestBody),
   });
+
   if (!res.ok) {
     throw new Error(`Failed to load submission history (${res.status}): ${await res.text()}`);
   }
-  const data = await res.json();
-  if (Array.isArray(data?.cases)) return data.cases;
-  if (Array.isArray(data?.data?.cases)) return data.data.cases;
-  return Array.isArray(data) ? data : [];
-}
 
+  const json = await res.json();
+  const rows: any[] = Array.isArray(json?.data)
+    ? json.data
+    : Array.isArray(json?.pxResults)
+      ? json.pxResults
+      : [];
+
+  if (!currentUser) {
+    return rows;
+  }
+
+  const normalizedUser = currentUser.toLowerCase();
+
+  // Defensive client-side filter: only keep rows that match the current user
+  return rows.filter((row) => {
+    const rowCreator = getRowCreator(row, creatorField);
+    return rowCreator === normalizedUser;
+  });
+}
 /**
  * 2. GET - Individual Submission (case details + attachments)
  */
@@ -232,8 +312,13 @@ async function attachAndUpdateCase(params: {
     });
 
     if (!patchRes.ok) {
+      const errBody = await patchRes.text();
+      if (patchRes.status === 400 && errBody.includes('Error_Invalid_Inputs_content')) {
+        console.warn('Pega rejected content on Create action; keeping case and attachments:', errBody);
+        return;
+      }
       throw new Error(
-        `Updating Create assignment failed (${patchRes.status}): ${await patchRes.text()}`
+        `Updating Create assignment failed (${patchRes.status}): ${errBody}`
       );
     }
   }

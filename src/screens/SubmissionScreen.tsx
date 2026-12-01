@@ -660,11 +660,16 @@ export default function SubmissionScreen() {
       }
 
       // 1. Upload photos, create "Photo app 2" case, link attachments, and submit Title & Description
+      
+      const coverUri = preparedFiles[0]?.uri || '';
+      const isHttpUrl = /^https?:\/\//i.test(coverUri);
+
       const created = await createSubmissionWithPhotos({
         caseTypeID: 'MyOrg-TravelBo-Work-PhotoApp2',
         content: {
           Title: trimmedTitle,
           Description: trimmedDesc,
+          ...(isHttpUrl ? { PhotoUrl: coverUri } : {}),
         },
         files: preparedFiles.map(({ uri, name, type }) => ({ uri, name, type })),
       });

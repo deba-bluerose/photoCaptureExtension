@@ -346,6 +346,13 @@ export default function PhotoDetailsScreen() {
               {formatHistoryDateTime(record.createdAt)}
             </Text>
           </View>
+
+          <View style={styles.field}>
+            <Text style={styles.fieldLabel}>Case Id</Text>
+            <Text style={styles.fieldValue}>
+              {record.displayId || ""}
+            </Text>
+          </View>
         </View>
       </ScrollView>
 
